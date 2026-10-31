@@ -1,0 +1,43 @@
+[project]
+name = "valjaat"
+version = "0.1.0"
+description = "A minimal coding agent harness"
+readme = "README.md"
+authors = [
+    { name = "Aleksi Hämäläinen" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "anthropic>=2.3,<3",
+    "rich>=15.0.0",
+]
+
+[project.scripts]
+valjaat = "valjaat.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.11.2,<0.12.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "ruff>=0.17.3",
+    "rust-just>=1.59.0",
+]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "basic"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = ["live: calls the real API and costs money; run with `just live`"]
