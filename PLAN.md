@@ -5,7 +5,7 @@
 | Step | State |
 |---|---|
 | 0. Scaffold | done |
-| 1. Chat | not started |
+| 1. Chat | done |
 | 2. Agent loop, read-only | not started |
 | 3. Editing and approvals | not started |
 | 4. Bash | not started |
@@ -171,10 +171,9 @@ Vertical slices, so the riskiest part, real API behaviour, is tested first. `jus
 
 ## To verify during implementation
 
-These came from the docs and haven't been run yet, so Step 1 or 2 must confirm them against SDK 2.3.0 and the live API:
+These came from the docs, so Step 2 must confirm what is still open against SDK 2.3.0 and the live API:
 - Top-level `cache_control` and `eager_input_streaming` work together on `client.messages.stream`.
-- Thinking blocks survive `model_dump` and replay without signature errors.
-- After a discarded reply the history ends on a user message, so the next prompt creates two user messages in a row. Confirm the API accepts this without editing earlier messages.
+- Thinking blocks survive `model_dump` and replay without signature errors. Step 1 could not confirm this: the model produced no thinking block on a short two-turn chat, so it needs a multi-step tool run.
 
 ## End-to-end verification
 
