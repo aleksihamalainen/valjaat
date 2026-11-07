@@ -1,7 +1,8 @@
+from collections.abc import Sequence
 from typing import Any, Literal, cast
 
 import anthropic
-from anthropic.types import ContentBlock, MessageParam
+from anthropic.types import ContentBlock, MessageParam, ToolParam
 from anthropic.types import Usage as ApiUsage
 
 from valjaat.loop import TextCallback
@@ -16,6 +17,7 @@ from valjaat.messages import (
     Turn,
     Usage,
 )
+from valjaat.tools import Tool
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -48,6 +50,17 @@ def block_to_api(block: Block) -> dict[str, Any]:
             return data
 
 
+def tool_to_api(tool: Tool) -> ToolParam:
+    return {
+        "name": tool.name,
+        "description": tool.description,
+        "input_schema": tool.input_schema,
+        # Streams large inputs as they are written. The API stops validating them, so
+        # loop.execute() validates every input before running the tool.
+        "eager_input_streaming": True,
+    }
+
+
 def message_to_api(message: Message) -> MessageParam:
     content = [block_to_api(block) for block in message.content]
     return cast(MessageParam, {"role": message.role, "content": content})
@@ -68,11 +81,13 @@ class AnthropicProvider:
         model: str,
         effort: Effort,
         system: str,
+        tools: Sequence[Tool],
         client: anthropic.Anthropic | None = None,
     ) -> None:
         self._model = model
         self._effort: Effort = effort
         self._system = system
+        self._tools = [tool_to_api(tool) for tool in tools]
         self._client = client or anthropic.Anthropic()
 
     def complete(
@@ -87,6 +102,7 @@ class AnthropicProvider:
                 max_tokens=MAX_TOKENS,
                 system=self._system,
                 messages=[message_to_api(message) for message in history],
+                tools=self._tools,
                 thinking={"type": "adaptive", "display": "summarized"},
                 output_config={"effort": self._effort},
                 cache_control={"type": "ephemeral"},
@@ -111,6 +127,11 @@ class AnthropicProvider:
             raise ProviderError(f"Could not reach the API: {error}") from error
         except anthropic.AnthropicError as error:
             raise ProviderError(f"Request failed: {error}") from error
+        except ValueError as error:
+            # With eager input streaming the SDK raises this for tool input it cannot parse.
+            raise ProviderError(
+                f"The model sent tool input that is not valid JSON: {error}"
+            ) from error
         except TypeError as error:
             # The SDK reports missing credentials as a TypeError, with no class of its own.
             if "authentication method" not in str(error):

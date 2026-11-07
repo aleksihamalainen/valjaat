@@ -26,6 +26,7 @@ from valjaat.providers.anthropic import (
     block_to_api,
     message_to_api,
 )
+from valjaat.tools import make_tools
 
 Handler = Callable[[httpx2.Request], httpx2.Response]
 
@@ -104,7 +105,7 @@ def provider_with(handler: Handler) -> AnthropicProvider:
         max_retries=0,
         http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)),
     )
-    return AnthropicProvider("test-model", "medium", "Be brief.", client)
+    return AnthropicProvider("test-model", "medium", "Be brief.", [], client)
 
 
 def ignore(_: str) -> None:
@@ -284,7 +285,7 @@ def test_missing_credentials_become_a_provider_error(
             transport=httpx2.MockTransport(lambda _: sse(*reply_events()))
         ),
     )
-    provider = AnthropicProvider("test-model", "medium", "Be brief.", client)
+    provider = AnthropicProvider("test-model", "medium", "Be brief.", [], client)
 
     with pytest.raises(ProviderError, match="No API credentials"):
         provider.complete([user("hi")], ignore, ignore)
@@ -295,7 +296,7 @@ LIVE_MODEL = "claude-sonnet-5-5"
 
 @pytest.mark.live
 def test_live_two_turn_chat_remembers_context() -> None:
-    provider = AnthropicProvider(LIVE_MODEL, "low", "Be brief.")
+    provider = AnthropicProvider(LIVE_MODEL, "low", "Be brief.", [])
     history = [user("My favourite number is 7321. Reply with just OK.")]
 
     first = provider.complete(history, ignore, ignore)
@@ -309,7 +310,7 @@ def test_live_two_turn_chat_remembers_context() -> None:
 @pytest.mark.live
 def test_live_second_request_reads_the_prompt_cache() -> None:
     long_system = "You are a careful assistant.\n" + "Prefer short, exact answers.\n" * 300
-    provider = AnthropicProvider(LIVE_MODEL, "low", long_system)
+    provider = AnthropicProvider(LIVE_MODEL, "low", long_system, [])
     history = [user("Reply with just OK.")]
 
     first = provider.complete(history, ignore, ignore)
@@ -322,8 +323,76 @@ def test_live_second_request_reads_the_prompt_cache() -> None:
 
 @pytest.mark.live
 def test_live_two_user_messages_in_a_row_are_accepted() -> None:
-    provider = AnthropicProvider(LIVE_MODEL, "low", "Be brief.")
+    provider = AnthropicProvider(LIVE_MODEL, "low", "Be brief.", [])
 
     turn = provider.complete([user("Hello."), user("Reply with just OK.")], ignore, ignore)
 
     assert not turn.incomplete
+
+
+def tool_use_events(*json_parts: str) -> list[dict[str, Any]]:
+    """A streamed reply that is a single tool call, its input sent in pieces."""
+    start, *_, delta, stop = reply_events("tool_use")
+    deltas = [
+        {
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": part},
+        }
+        for part in json_parts
+    ]
+    return [
+        start,
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "read_file", "input": {}},
+        },
+        *deltas,
+        {"type": "content_block_stop", "index": 0},
+        delta,
+        stop,
+    ]
+
+
+def test_tools_are_sent_with_eager_input_streaming(tmp_path: Path) -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        bodies.append(json.loads(request.content))
+        return sse(*reply_events())
+
+    client = anthropic.Anthropic(
+        api_key="test",
+        max_retries=0,
+        http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(handler)),
+    )
+    tools = make_tools(tmp_path)
+    AnthropicProvider("test-model", "medium", "Be brief.", tools, client).complete(
+        [user("hi")], ignore, ignore
+    )
+
+    sent = bodies[0]["tools"]
+    assert [t["name"] for t in sent] == ["read_file", "list_dir"]
+    assert sent[0] == {
+        "name": "read_file",
+        "description": tools[0].description,
+        "input_schema": tools[0].input_schema,
+        "eager_input_streaming": True,
+    }
+
+
+def test_streamed_tool_input_is_assembled_into_a_tool_call() -> None:
+    provider = provider_with(lambda _: sse(*tool_use_events('{"path": "a', '.py"}')))
+
+    turn = provider.complete([user("hi")], ignore, ignore)
+
+    assert turn.tool_calls == [ToolCall("t1", "read_file", {"path": "a.py"})]
+    assert not turn.incomplete
+
+
+def test_unparseable_tool_input_becomes_a_provider_error() -> None:
+    provider = provider_with(lambda _: sse(*tool_use_events('{"path": nope}')))
+
+    with pytest.raises(ProviderError, match="not valid JSON"):
+        provider.complete([user("hi")], ignore, ignore)

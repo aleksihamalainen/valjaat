@@ -1,7 +1,8 @@
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
-from valjaat.messages import Message, Turn
+from valjaat.messages import Block, Message, ToolCall, ToolResult, Turn, assistant, user
+from valjaat.tools import Tool, ToolError, validate
 
 TextCallback = Callable[[str], None]
 
@@ -13,3 +14,69 @@ class Provider(Protocol):
         on_text: TextCallback,
         on_thinking: TextCallback,
     ) -> Turn: ...
+
+
+class AgentUI(Protocol):
+    def on_text(self, text: str) -> None: ...
+
+    def on_thinking(self, text: str) -> None: ...
+
+    def on_tool_call(self, call: ToolCall) -> None: ...
+
+    def on_tool_result(self, call: ToolCall, result: ToolResult) -> None: ...
+
+    def on_stop(self, turn: Turn) -> None:
+        """The reply was refused or cut off, and has been discarded."""
+        ...
+
+    def on_step_limit(self, max_steps: int) -> None: ...
+
+
+def run_turn(
+    history: list[Message],
+    provider: Provider,
+    tools: Sequence[Tool],
+    ui: AgentUI,
+    max_steps: int = 50,
+) -> None:
+    """Run one user turn: call the model, run its tools, repeat until it stops asking.
+
+    ProviderError is left to the caller. Everything a tool does becomes a ToolResult.
+    """
+    by_name = {tool.name: tool for tool in tools}
+    for _ in range(max_steps):
+        turn = provider.complete(history, ui.on_text, ui.on_thinking)
+        if turn.incomplete:
+            # A reply cut off mid tool call may have a truncated input, so none of it runs.
+            ui.on_stop(turn)
+            return
+        history.append(assistant(turn.blocks))
+        if not turn.tool_calls:
+            return
+
+        results: list[Block] = []
+        for call in turn.tool_calls:
+            ui.on_tool_call(call)
+            result = execute(call, by_name)
+            ui.on_tool_result(call, result)
+            results.append(result)
+        # Every call needs its result, and all of them go back in one message.
+        history.append(user(results))
+    ui.on_step_limit(max_steps)
+
+
+def execute(call: ToolCall, tools: dict[str, Tool]) -> ToolResult:
+    tool = tools.get(call.name)
+    if tool is None:
+        available = ", ".join(tools)
+        return ToolResult(call.id, f"Unknown tool '{call.name}'. Available: {available}", True)
+    problem = validate(tool.input_schema, call.input)
+    if problem:
+        return ToolResult(call.id, f"Invalid input for {call.name}: {problem}", True)
+    try:
+        return ToolResult(call.id, tool.run(call.input))
+    except ToolError as error:
+        return ToolResult(call.id, str(error), True)
+    except Exception as error:
+        # A bug in a tool must not end the session. The model sees it and can work around it.
+        return ToolResult(call.id, f"{call.name} failed: {type(error).__name__}: {error}", True)

@@ -1,0 +1,212 @@
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from valjaat.loop import run_turn
+from valjaat.messages import (
+    Message,
+    OpaqueBlock,
+    ProviderError,
+    TextBlock,
+    ToolCall,
+    ToolResult,
+    Turn,
+    assistant,
+    user,
+)
+from valjaat.providers.anthropic import AnthropicProvider
+from valjaat.tools import Tool, make_tools
+
+
+@dataclass
+class ScriptedUI:
+    events: list[tuple[str, Any]] = field(default_factory=list)
+
+    def on_text(self, text: str) -> None:
+        self.events.append(("text", text))
+
+    def on_thinking(self, text: str) -> None:
+        self.events.append(("thinking", text))
+
+    def on_tool_call(self, call: ToolCall) -> None:
+        self.events.append(("call", call.name))
+
+    def on_tool_result(self, call: ToolCall, result: ToolResult) -> None:
+        self.events.append(("result", result))
+
+    def on_stop(self, turn: Turn) -> None:
+        self.events.append(("stop", turn.stop_reason))
+
+    def on_step_limit(self, max_steps: int) -> None:
+        self.events.append(("limit", max_steps))
+
+
+def echo(input: dict[str, Any]) -> str:
+    return f"echo {input['word']}"
+
+
+def crash(input: dict[str, Any]) -> str:
+    raise RuntimeError("bug")
+
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"word": {"type": "string"}},
+    "required": ["word"],
+    "additionalProperties": False,
+}
+TOOLS = [Tool("echo", "Echo a word.", SCHEMA, echo), Tool("crash", "Always fails.", SCHEMA, crash)]
+
+
+def call(id: str, name: str = "echo", **input: Any) -> ToolCall:
+    return ToolCall(id, name, input or {"word": id})
+
+
+def asks(*calls: ToolCall) -> Turn:
+    return Turn(list(calls), "tool_use")
+
+
+def says(text: str) -> Turn:
+    return Turn([TextBlock(text)], "end_turn")
+
+
+def run(script: list[Turn | Exception], fake_provider, max_steps: int = 50):
+    provider = fake_provider(script)
+    history = [user("go")]
+    ui = ScriptedUI()
+    run_turn(history, provider, TOOLS, ui, max_steps)
+    return history, provider, ui
+
+
+def test_a_reply_without_tool_calls_ends_the_turn(fake_provider) -> None:
+    history, provider, ui = run([says("hi")], fake_provider)
+
+    assert history == [user("go"), assistant([TextBlock("hi")])]
+    assert ui.events == [("text", "hi")]
+
+
+def test_tool_round_trip(fake_provider) -> None:
+    ask = asks(call("t1"))
+    history, provider, _ = run([ask, says("done")], fake_provider)
+
+    assert history == [
+        user("go"),
+        assistant(ask.blocks),
+        user([ToolResult("t1", "echo t1")]),
+        assistant([TextBlock("done")]),
+    ]
+    # The second request carries the call and its result.
+    assert provider.requests[1] == history[:3]
+
+
+def test_several_calls_get_their_results_in_one_message_in_order(fake_provider) -> None:
+    history, _, ui = run([asks(call("a"), call("b"), call("c")), says("done")], fake_provider)
+
+    assert history[2] == user(
+        [ToolResult("a", "echo a"), ToolResult("b", "echo b"), ToolResult("c", "echo c")]
+    )
+    assert [e for e in ui.events if e[0] == "call"] == [("call", "echo")] * 3
+
+
+@pytest.mark.parametrize(
+    ("bad_call", "message"),
+    [
+        (ToolCall("t1", "rm", {}), "Unknown tool 'rm'. Available: echo, crash"),
+        (
+            ToolCall("t1", "echo", {"word": 3}),
+            "Invalid input for echo: 'word' must be of type string",
+        ),
+        (ToolCall("t1", "echo", {}), "Invalid input for echo: missing required field 'word'"),
+        (ToolCall("t1", "crash", {"word": "x"}), "crash failed: RuntimeError: bug"),
+    ],
+)
+def test_tool_failures_go_back_to_the_model_as_errors(
+    bad_call: ToolCall, message: str, fake_provider
+) -> None:
+    history, _, _ = run([asks(bad_call), says("sorry")], fake_provider)
+
+    assert history[2] == user([ToolResult("t1", message, is_error=True)])
+    assert history[3] == assistant([TextBlock("sorry")])
+
+
+def test_real_tool_error_reaches_the_model(tmp_path: Path, fake_provider) -> None:
+    provider = fake_provider([asks(ToolCall("t1", "read_file", {"path": "nope"})), says("ok")])
+    history = [user("go")]
+
+    run_turn(history, provider, make_tools(tmp_path), ScriptedUI())
+
+    assert history[2] == user([ToolResult("t1", "No such file: nope", is_error=True)])
+
+
+def test_step_limit_stops_a_model_that_never_finishes(fake_provider) -> None:
+    script: list[Turn | Exception] = [asks(call(f"t{n}")) for n in range(3)]
+    history, provider, ui = run(script, fake_provider, max_steps=3)
+
+    assert len(provider.requests) == 3
+    assert ui.events[-1] == ("limit", 3)
+    # Every call still got its result, so the history is valid to continue from.
+    assert history[-1] == user([ToolResult("t2", "echo t2")])
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal", "pause_turn", None])
+def test_an_incomplete_reply_is_discarded_and_its_tools_never_run(
+    stop_reason: str | None, fake_provider
+) -> None:
+    cut_off = Turn([TextBlock("let me"), call("t1", "crash")], stop_reason)
+    history, _, ui = run([cut_off], fake_provider)
+
+    assert history == [user("go")]
+    assert ui.events[-1] == ("stop", stop_reason)
+    assert not any(event[0] == "call" for event in ui.events)
+
+
+def test_an_incomplete_reply_after_a_tool_step_keeps_the_earlier_steps(fake_provider) -> None:
+    ask = asks(call("t1"))
+    history, _, _ = run([ask, Turn([TextBlock("no")], "refusal")], fake_provider)
+
+    assert history == [user("go"), assistant(ask.blocks), user([ToolResult("t1", "echo t1")])]
+
+
+@pytest.mark.parametrize("stop_reason", ["end_turn", "tool_use", "stop_sequence"])
+def test_complete_stop_reasons_are_accepted(stop_reason: str, fake_provider) -> None:
+    history, _, _ = run([Turn([TextBlock("hi")], stop_reason)], fake_provider)
+
+    assert history[-1] == assistant([TextBlock("hi")])
+
+
+def test_provider_errors_reach_the_caller(fake_provider) -> None:
+    with pytest.raises(ProviderError):
+        run([ProviderError("Rate limited.")], fake_provider)
+
+
+@pytest.mark.live
+def test_live_multi_step_run_replays_thinking(tmp_path: Path) -> None:
+    # Easy tasks get no thinking at all, so each step needs real reasoning.
+    (tmp_path / "start.txt").write_text(
+        "Find the smallest prime number greater than 4000 whose digits sum to 13. "
+        "Read the file named after it with .txt appended.\n"
+    )
+    (tmp_path / "4027.txt").write_text(
+        "Count the integers from 1 to 200 that are divisible by 3 or 7 but not both, "
+        "then read the file named after that count with .txt appended.\n"
+    )
+    (tmp_path / "76.txt").write_text("The secret word is lantern.\n")
+    tools = make_tools(tmp_path)
+    provider = AnthropicProvider("claude-sonnet-5-5", "max", "Use your tools.", tools)
+    history: list[Message] = [
+        user("Follow the instructions in start.txt one file at a time. What is the secret word?")
+    ]
+    ui = ScriptedUI()
+
+    run_turn(history, provider, tools, ui)
+
+    stops = [event for event in ui.events if event[0] in ("stop", "limit")]
+    assert stops == []
+    replies = [m for m in history if m.role == "assistant"]
+    assert len(replies) >= 3
+    final = replies[-1].content
+    assert any(isinstance(b, TextBlock) and "lantern" in b.text.lower() for b in final)
+    # Thinking from earlier steps was sent back on later requests without being rejected.
+    assert any(isinstance(b, OpaqueBlock) for m in replies[:-1] for b in m.content)

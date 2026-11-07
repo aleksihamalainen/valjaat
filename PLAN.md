@@ -6,7 +6,7 @@
 |---|---|
 | 0. Scaffold | done |
 | 1. Chat | done |
-| 2. Agent loop, read-only | not started |
+| 2. Agent loop, read-only | done |
 | 3. Editing and approvals | not started |
 | 4. Bash | not started |
 | 5. Robustness | not started |
@@ -53,7 +53,7 @@ src/valjaat/
 tests/           # one test file per module, FakeProvider in conftest.py
 ```
 
-Dependencies point one way: `cli` wires everything together, `loop` knows only `messages` and the protocols it defines, and only `providers/anthropic.py` knows Anthropic. `AgentUI` is a protocol because it has two real implementations from day one: the terminal and a scripted test UI.
+Dependencies point one way: `cli` wires everything together, `loop` knows only `messages`, `tools` and the protocols it defines, and only `providers/anthropic.py` knows Anthropic. `AgentUI` is a protocol because it has two real implementations from day one: the terminal and a scripted test UI.
 
 The heart of the project, in `loop.py`:
 
@@ -169,11 +169,12 @@ Vertical slices, so the riskiest part, real API behaviour, is tested first. `jus
 - **Live tests are marked `live`** and skipped by default. They spend real money, so they run only through `just live`, never in `just check`.
 - No evals or coverage targets for the MVP.
 
-## To verify during implementation
+## Verified during implementation
 
-These came from the docs, so Step 2 must confirm what is still open against SDK 2.3.0 and the live API:
+Checked against SDK 2.3.0 and the live API in Step 2:
 - Top-level `cache_control` and `eager_input_streaming` work together on `client.messages.stream`.
-- Thinking blocks survive `model_dump` and replay without signature errors. Step 1 could not confirm this: the model produced no thinking block on a short two-turn chat, so it needs a multi-step tool run.
+- Thinking blocks survive `model_dump` and replay without signature errors across a multi-step tool run.
+- The model often skips thinking entirely on easy tasks, even at `high` effort. The live replay test therefore uses a chained arithmetic puzzle at `max` effort.
 
 ## End-to-end verification
 
