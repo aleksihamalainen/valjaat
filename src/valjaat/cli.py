@@ -7,13 +7,17 @@ from typing import Literal, get_args
 
 from rich.console import Console
 
-from valjaat.loop import Provider, run_turn
+from valjaat.approvals import Approvals, Decision
+from valjaat.loop import Answer, Provider, run_turn
 from valjaat.messages import Message, ProviderError, ToolCall, ToolResult, Turn, user
 from valjaat.providers.anthropic import AnthropicProvider, Effort
 from valjaat.tools import Tool, make_tools
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_EFFORT = "medium"
+MAX_SHOWN_VALUE = 60
+_ANSWERS: dict[str, Answer] = {"y": "yes", "n": "no", "a": "always"}
+_DIFF_STYLES = {"+": "green", "-": "red", "@": "cyan"}
 
 
 def system_prompt(root: Path) -> str:
@@ -21,10 +25,14 @@ def system_prompt(root: Path) -> str:
     return f"""\
 You are Valjaat, a coding assistant working with a developer in their terminal.
 
-The working directory is {root}. Your tools can list directories and read files inside it; \
-paths are relative to it. You cannot edit files or run commands yet.
+The working directory is {root}. Your tools can list directories, read files, and create \
+and edit files inside it; paths are relative to it. You cannot run commands yet.
 
-Look at the relevant code before answering questions about it. Be direct and concise."""
+The developer approves each change to a file. If they deny one, don't retry it unchanged: \
+adapt, or ask them what they want instead.
+
+Look at the relevant code before answering questions about it or changing it. Be direct and \
+concise."""
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -35,14 +43,20 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _shorten(value: object) -> str:
+    text = str(value).replace("\n", "⏎")
+    return text if len(text) <= MAX_SHOWN_VALUE else text[: MAX_SHOWN_VALUE - 1] + "…"
+
+
 def describe_call(call: ToolCall) -> str:
-    arguments = " ".join(f"{name}={value}" for name, value in call.input.items())
+    arguments = " ".join(f"{name}={_shorten(value)}" for name, value in call.input.items())
     return f"{call.name} {arguments}".rstrip()
 
 
 class TerminalUI:
-    def __init__(self, console: Console) -> None:
+    def __init__(self, console: Console, read: Callable[[str], str]) -> None:
         self._console = console
+        self._read = read
         # What kind of streamed output, if any, is on the current unfinished line.
         self._open_line: Literal["text", "thinking"] | None = None
 
@@ -62,6 +76,23 @@ class TerminalUI:
     def on_tool_call(self, call: ToolCall) -> None:
         self._start(None)
         self._console.print(f"→ {describe_call(call)}", style="cyan", markup=False, highlight=False)
+
+    def approve(self, call: ToolCall, decision: Decision, preview: str | None) -> Answer:
+        if preview is not None:
+            for line in preview.splitlines():
+                header = line.startswith(("+++", "---"))
+                style = "bold" if header else _DIFF_STYLES.get(line[:1])
+                self._console.print(f"  {line}", style=style, markup=False, highlight=False)
+        options = f"[y]es, [n]o, [a]lways for {call.name}" if decision.can_always else "[y]es, [n]o"
+        question = f"  {decision.reason}. Allow? {options}: "
+        while True:
+            try:
+                reply = self._read(question).strip().lower()
+            except EOFError:
+                return "no"
+            answer = _ANSWERS.get(reply[:1])
+            if answer is not None and (answer != "always" or decision.can_always):
+                return answer
 
     def on_tool_result(self, call: ToolCall, result: ToolResult) -> None:
         if result.is_error:
@@ -89,14 +120,15 @@ class TerminalUI:
 def repl(
     provider: Provider,
     tools: Sequence[Tool],
-    read: Callable[[], str],
+    approvals: Approvals,
+    read: Callable[[str], str],
     console: Console,
 ) -> None:
     history: list[Message] = []
-    ui = TerminalUI(console)
+    ui = TerminalUI(console, read)
     try:
         while True:
-            prompt = read().strip()
+            prompt = read("> ").strip()
             if not prompt:
                 continue
 
@@ -104,7 +136,7 @@ def repl(
             # The next prompt simply follows it.
             history.append(user(prompt))
             try:
-                run_turn(history, provider, tools, ui)
+                run_turn(history, provider, tools, approvals, ui)
             except ProviderError as error:
                 ui.error(str(error))
             ui.end_turn()
@@ -117,4 +149,4 @@ def main() -> None:
     root = Path.cwd().resolve()
     tools = make_tools(root)
     provider = AnthropicProvider(args.model, args.effort, system_prompt(root), tools)
-    repl(provider, tools, lambda: input("> "), Console())
+    repl(provider, tools, Approvals(root), input, Console())

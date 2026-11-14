@@ -43,6 +43,7 @@ After `max_steps` steps the loop gives up and tells the UI. The history still en
 
 - **Unknown tool name:** the result lists the tools that exist.
 - **Invalid input:** `tools.validate()` checks it against the tool's schema first. Tools are sent with `eager_input_streaming`, so the API streams input as it is generated but no longer validates it. Our check is the only one.
+- **Denied:** `Approvals` said no, or the developer did. See below.
 - **`ToolError`:** an expected failure, such as a missing file, written for the model to read.
 - **Any other exception:** a bug in the tool. It is reported, not raised.
 
@@ -52,6 +53,32 @@ Input the SDK cannot parse at all fails while streaming, before there is a call 
 
 `tools.resolve_inside()` joins the path to the working directory, calls `resolve()`, and checks the result with `is_relative_to()`. `resolve()` follows symlinks and collapses `..`, and an absolute path replaces the root when joined, so one check covers all three ways out.
 
-Files that often hold secrets (`.env*`, key files, anything under `.git/`) are refused even inside the project. The check runs on the resolved path, so a symlink to `.env` is refused too. Step 3 turns this refusal into an approval prompt.
+Files that often hold secrets (`.env*`, key files, anything under `.git/`) always need approval, even to read. The check runs on the resolved path, so a symlink to `.env` asks too.
 
 Output is capped. `read_file` shows up to 2000 lines, 2000 characters per line and 50,000 characters in total. When it stops early, the result names the offset to continue from. `list_dir` shows up to 1000 entries. Truncation is always stated, so the model knows what it hasn't seen.
+
+## How edits are approved
+
+Between validation and running, `loop.execute()` asks `Approvals.decide()` about the call. It is pure policy, with no input or output, so it can be tested as a table:
+
+| Call | Decision |
+|---|---|
+| Path outside the working directory | **deny**, and the model sees why |
+| Secret file, any tool | **ask**, without offering "always" |
+| `read_file`, `list_dir` | **allow** |
+| `write_file`, `edit_file` already granted with `a` | **allow** |
+| `write_file`, `edit_file` | **ask** |
+
+On **ask**, the loop first calls the tool's `preview`, which works out the change and returns a unified diff without writing anything. Then it calls `AgentUI.approve()`, which shows the diff and returns `yes`, `no` or `always`:
+
+- `yes` runs the call once.
+- `no` returns an error result, *"The developer denied this edit_file call."*, and the loop moves on to the next call. The model reads the denial and adapts, and the system prompt tells it not to retry the same change unchanged.
+- `always` runs the call and grants that tool for the session. The loop ignores it if the prompt didn't offer it.
+
+An edit that can't apply (no match, or several) fails in `preview`, so the developer is never asked to approve something that would fail anyway.
+
+## How `edit_file` stays safe
+
+`old_str` must occur exactly once. No match and many matches are both errors, and each message tells the model what to do next: re-read the file, or include more surrounding lines. Replacing the first of several matches would silently edit the wrong place.
+
+Files are read and written with `newline=""`, so `\r\n` line endings survive an edit unchanged.

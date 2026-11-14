@@ -373,7 +373,7 @@ def test_tools_are_sent_with_eager_input_streaming(tmp_path: Path) -> None:
     )
 
     sent = bodies[0]["tools"]
-    assert [t["name"] for t in sent] == ["read_file", "list_dir"]
+    assert [t["name"] for t in sent] == ["read_file", "list_dir", "write_file", "edit_file"]
     assert sent[0] == {
         "name": "read_file",
         "description": tools[0].description,

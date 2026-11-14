@@ -4,7 +4,8 @@ from typing import Any
 
 import pytest
 
-from valjaat.loop import run_turn
+from valjaat.approvals import Approvals, Decision
+from valjaat.loop import Answer, run_turn
 from valjaat.messages import (
     Message,
     OpaqueBlock,
@@ -22,7 +23,8 @@ from valjaat.tools import Tool, make_tools
 
 @dataclass
 class ScriptedUI:
-    events: list[tuple[str, Any]] = field(default_factory=list)
+    answers: list[Answer] = field(default_factory=list)
+    events: list[tuple[Any, ...]] = field(default_factory=list)
 
     def on_text(self, text: str) -> None:
         self.events.append(("text", text))
@@ -32,6 +34,10 @@ class ScriptedUI:
 
     def on_tool_call(self, call: ToolCall) -> None:
         self.events.append(("call", call.name))
+
+    def approve(self, call: ToolCall, decision: Decision, preview: str | None) -> Answer:
+        self.events.append(("approve", call.name, decision, preview))
+        return self.answers.pop(0)
 
     def on_tool_result(self, call: ToolCall, result: ToolResult) -> None:
         self.events.append(("result", result))
@@ -76,7 +82,7 @@ def run(script: list[Turn | Exception], fake_provider, max_steps: int = 50):
     provider = fake_provider(script)
     history = [user("go")]
     ui = ScriptedUI()
-    run_turn(history, provider, TOOLS, ui, max_steps)
+    run_turn(history, provider, TOOLS, Approvals(Path.cwd()), ui, max_steps)
     return history, provider, ui
 
 
@@ -135,7 +141,7 @@ def test_real_tool_error_reaches_the_model(tmp_path: Path, fake_provider) -> Non
     provider = fake_provider([asks(ToolCall("t1", "read_file", {"path": "nope"})), says("ok")])
     history = [user("go")]
 
-    run_turn(history, provider, make_tools(tmp_path), ScriptedUI())
+    run_turn(history, provider, make_tools(tmp_path), Approvals(tmp_path), ScriptedUI())
 
     assert history[2] == user([ToolResult("t1", "No such file: nope", is_error=True)])
 
@@ -181,6 +187,102 @@ def test_provider_errors_reach_the_caller(fake_provider) -> None:
         run([ProviderError("Rate limited.")], fake_provider)
 
 
+def run_tools(
+    root: Path, calls: list[ToolCall], answers: list[Answer], fake_provider
+) -> tuple[list[Message], ScriptedUI]:
+    provider = fake_provider([asks(*calls), says("ok")])
+    history = [user("go")]
+    ui = ScriptedUI(answers)
+    run_turn(history, provider, make_tools(root), Approvals(root), ui)
+    return history, ui
+
+
+def write_call(id: str, path: str = "a.txt", content: str = "new\n") -> ToolCall:
+    return ToolCall(id, "write_file", {"path": path, "content": content})
+
+
+def approvals_asked(ui: ScriptedUI) -> list[tuple[Any, ...]]:
+    return [event for event in ui.events if event[0] == "approve"]
+
+
+def test_an_approved_write_runs_after_showing_its_diff(tmp_path: Path, fake_provider) -> None:
+    (tmp_path / "a.txt").write_text("old\n")
+
+    history, ui = run_tools(tmp_path, [write_call("t1")], ["yes"], fake_provider)
+
+    assert history[2] == user([ToolResult("t1", "Overwrote a.txt (1 lines).")])
+    [(_, name, decision, preview)] = approvals_asked(ui)
+    assert (name, decision.reason) == ("write_file", "write_file changes files")
+    assert preview.splitlines()[-2:] == ["-old", "+new"]
+
+
+def test_a_denied_write_reaches_the_model_as_an_error(tmp_path: Path, fake_provider) -> None:
+    history, _ = run_tools(tmp_path, [write_call("t1")], ["no"], fake_provider)
+
+    denied = ToolResult("t1", "The developer denied this write_file call.", is_error=True)
+    assert history[2] == user([denied])
+    assert history[3] == assistant([TextBlock("ok")])
+    assert not (tmp_path / "a.txt").exists()
+
+
+def test_a_denial_does_not_stop_later_calls(tmp_path: Path, fake_provider) -> None:
+    calls = [write_call("t1", "a.txt"), write_call("t2", "b.txt")]
+
+    history, _ = run_tools(tmp_path, calls, ["no", "yes"], fake_provider)
+
+    assert [r.is_error for r in history[2].content if isinstance(r, ToolResult)] == [True, False]
+    assert (tmp_path / "b.txt").exists()
+
+
+def test_always_stops_asking_for_that_tool(tmp_path: Path, fake_provider) -> None:
+    calls = [write_call("t1", "a.txt"), write_call("t2", "b.txt")]
+
+    _, ui = run_tools(tmp_path, calls, ["always"], fake_provider)
+
+    assert len(approvals_asked(ui)) == 1
+    assert (tmp_path / "b.txt").exists()
+
+
+def test_always_is_ignored_where_it_is_not_offered(tmp_path: Path, fake_provider) -> None:
+    calls = [write_call("t1", ".env"), write_call("t2", "b.txt")]
+
+    _, ui = run_tools(tmp_path, calls, ["always", "yes"], fake_provider)
+
+    assert len(approvals_asked(ui)) == 2
+
+
+def test_reading_a_secret_asks_first(tmp_path: Path, fake_provider) -> None:
+    (tmp_path / ".env").write_text("SECRET=1")
+    read_env = ToolCall("t1", "read_file", {"path": ".env"})
+
+    history, ui = run_tools(tmp_path, [read_env], ["yes"], fake_provider)
+
+    assert history[2] == user([ToolResult("t1", "     1\tSECRET=1")])
+    [(_, _, decision, preview)] = approvals_asked(ui)
+    assert decision == Decision("ask", ".env may contain secrets", can_always=False)
+    assert preview is None
+
+
+def test_an_edit_that_cannot_apply_fails_without_asking(tmp_path: Path, fake_provider) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n")
+    bad_edit = ToolCall("t1", "edit_file", {"path": "a.py", "old_str": "y", "new_str": "z"})
+
+    history, ui = run_tools(tmp_path, [bad_edit], [], fake_provider)
+
+    [result] = history[2].content
+    assert isinstance(result, ToolResult) and result.is_error
+    assert "old_str was not found" in result.content
+    assert approvals_asked(ui) == []
+
+
+def test_a_write_outside_is_denied_without_asking(tmp_path: Path, fake_provider) -> None:
+    history, ui = run_tools(tmp_path, [write_call("t1", "../x")], [], fake_provider)
+
+    denied = ToolResult("t1", "../x is outside the working directory.", is_error=True)
+    assert history[2] == user([denied])
+    assert approvals_asked(ui) == []
+
+
 @pytest.mark.live
 def test_live_multi_step_run_replays_thinking(tmp_path: Path) -> None:
     # Easy tasks get no thinking at all, so each step needs real reasoning.
@@ -200,7 +302,7 @@ def test_live_multi_step_run_replays_thinking(tmp_path: Path) -> None:
     ]
     ui = ScriptedUI()
 
-    run_turn(history, provider, tools, ui)
+    run_turn(history, provider, tools, Approvals(tmp_path), ui)
 
     stops = [event for event in ui.events if event[0] in ("stop", "limit")]
     assert stops == []

@@ -1,16 +1,15 @@
+import difflib
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 DEFAULT_READ_LINES = 2000
 MAX_LINE_CHARS = 2000
 MAX_OUTPUT_CHARS = 50_000
 MAX_LIST_ENTRIES = 1000
 
-_SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx"}
-_SSH_KEY_NAMES = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
 _SCHEMA_TYPES: dict[str, type] = {"string": str, "integer": int}
 
 
@@ -24,6 +23,10 @@ class Tool:
     description: str
     input_schema: dict[str, Any]
     run: Callable[[dict[str, Any]], str]
+    # Read and write tools are file tools: they take a "path" input, which approvals check.
+    kind: Literal["read", "write"] = "read"
+    # Shows what run() would change, without changing anything. Used in approval prompts.
+    preview: Callable[[dict[str, Any]], str] | None = None
 
 
 def validate(schema: dict[str, Any], value: dict[str, Any]) -> str | None:
@@ -58,28 +61,8 @@ def resolve_inside(root: Path, path: str) -> Path:
     return resolved
 
 
-def is_sensitive(root: Path, path: Path) -> bool:
-    """Best effort: files that commonly hold secrets."""
-    name = path.name
-    return (
-        ".git" in path.relative_to(root).parts
-        or name == ".env"
-        or name.startswith(".env.")
-        or path.suffix in _SECRET_SUFFIXES
-        or name in _SSH_KEY_NAMES
-    )
-
-
-def _resolve_readable(root: Path, path: str) -> Path:
-    resolved = resolve_inside(root, path)
-    if is_sensitive(root, resolved):
-        # Step 3 turns this into an approval prompt.
-        raise ToolError(f"{path} may contain secrets, so reading it is not allowed.")
-    return resolved
-
-
 def read_file(root: Path, input: dict[str, Any]) -> str:
-    path = _resolve_readable(root, input["path"])
+    path = resolve_inside(root, input["path"])
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError as error:
@@ -123,7 +106,7 @@ def read_file(root: Path, input: dict[str, Any]) -> str:
 
 def list_dir(root: Path, input: dict[str, Any]) -> str:
     shown_path = input.get("path", ".")
-    path = _resolve_readable(root, shown_path)
+    path = resolve_inside(root, shown_path)
     try:
         children = sorted(path.iterdir(), key=lambda child: child.name)
     except FileNotFoundError as error:
@@ -142,6 +125,95 @@ def list_dir(root: Path, input: dict[str, Any]) -> str:
     return output
 
 
+def _read_for_edit(path: Path, shown: str) -> str | None:
+    """The current text of a file, or None if it doesn't exist yet."""
+    try:
+        # newline="" keeps \r\n as it is, so an edit never rewrites a file's line endings.
+        return path.read_text(encoding="utf-8", newline="")
+    except FileNotFoundError:
+        return None
+    except IsADirectoryError as error:
+        raise ToolError(f"{shown} is a directory.") from error
+    except UnicodeDecodeError as error:
+        raise ToolError(f"{shown} is not a UTF-8 text file, so it can't be edited.") from error
+    except OSError as error:
+        raise ToolError(f"Could not read {shown}: {error.strerror}") from error
+
+
+def _write(path: Path, shown: str, text: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="")
+    except IsADirectoryError as error:
+        raise ToolError(f"{shown} is a directory.") from error
+    except OSError as error:
+        raise ToolError(f"Could not write {shown}: {error.strerror}") from error
+
+
+def unified_diff(shown: str, old: str | None, new: str) -> str:
+    before = "/dev/null" if old is None else f"a/{shown}"
+    lines = difflib.unified_diff(
+        (old or "").splitlines(), new.splitlines(), before, f"b/{shown}", lineterm=""
+    )
+    return "\n".join(lines) or "[no changes]"
+
+
+def _planned_write(root: Path, input: dict[str, Any]) -> tuple[Path, str | None, str]:
+    path = resolve_inside(root, input["path"])
+    return path, _read_for_edit(path, input["path"]), input["content"]
+
+
+def _planned_edit(root: Path, input: dict[str, Any]) -> tuple[Path, str, str]:
+    """Check an edit and work out the new text, without writing anything."""
+    shown: str = input["path"]
+    old_str: str = input["old_str"]
+    new_str: str = input["new_str"]
+    path = resolve_inside(root, shown)
+    if not old_str:
+        raise ToolError("old_str is empty. Use write_file to create a file.")
+    if old_str == new_str:
+        raise ToolError("old_str and new_str are the same, so there is nothing to change.")
+    text = _read_for_edit(path, shown)
+    if text is None:
+        raise ToolError(f"No such file: {shown}. Use write_file to create it.")
+    count = text.count(old_str)
+    if count == 0:
+        raise ToolError(
+            f"old_str was not found in {shown}. Read the file again and copy the text "
+            "exactly, including whitespace and indentation."
+        )
+    if count > 1:
+        raise ToolError(
+            f"old_str appears {count} times in {shown}. "
+            "Include more of the surrounding lines so it matches exactly once."
+        )
+    return path, text, text.replace(old_str, new_str)
+
+
+def preview_write(root: Path, input: dict[str, Any]) -> str:
+    _, old, new = _planned_write(root, input)
+    return unified_diff(input["path"], old, new)
+
+
+def write_file(root: Path, input: dict[str, Any]) -> str:
+    path, old, new = _planned_write(root, input)
+    _write(path, input["path"], new)
+    lines = len(new.splitlines())
+    verb = "Created" if old is None else "Overwrote"
+    return f"{verb} {input['path']} ({lines} lines)."
+
+
+def preview_edit(root: Path, input: dict[str, Any]) -> str:
+    _, old, new = _planned_edit(root, input)
+    return unified_diff(input["path"], old, new)
+
+
+def edit_file(root: Path, input: dict[str, Any]) -> str:
+    path, _, new = _planned_edit(root, input)
+    _write(path, input["path"], new)
+    return f"Edited {input['path']}."
+
+
 READ_FILE = """\
 Read a UTF-8 text file in the working directory. Use this to look at code, config and docs \
 before answering questions about them or changing them. Each line is prefixed with its line \
@@ -151,6 +223,20 @@ longer files, the result says which offset to use for the next part."""
 LIST_DIR = """\
 List the entries of a directory in the working directory, sorted by name. Directories end \
 with "/". Use this to find your way around a project before reading files."""
+
+WRITE_FILE = """\
+Create a file, or replace the whole content of an existing one, in the working directory. \
+Missing parent directories are created. Prefer edit_file for changing part of an existing \
+file. The developer sees a diff and must approve the write, and may deny it."""
+
+EDIT_FILE = """\
+Replace one exact piece of text in an existing file in the working directory. old_str must \
+match the file exactly, including whitespace and indentation, and must occur exactly once; \
+include surrounding lines to make it unique. Do not include the line-number prefixes from \
+read_file. Read the file before editing it. The developer sees a diff and must approve the \
+edit, and may deny it."""
+
+_PATH = {"type": "string", "description": "Path relative to the working directory"}
 
 
 def make_tools(root: Path) -> list[Tool]:
@@ -162,10 +248,7 @@ def make_tools(root: Path) -> list[Tool]:
             input_schema={
                 "type": "object",
                 "properties": {
-                    "path": {
-                        "type": "string",
-                        "description": "Path relative to the working directory",
-                    },
+                    "path": _PATH,
                     "offset": {
                         "type": "integer",
                         "minimum": 1,
@@ -196,5 +279,38 @@ def make_tools(root: Path) -> list[Tool]:
                 "additionalProperties": False,
             },
             run=partial(list_dir, root),
+        ),
+        Tool(
+            name="write_file",
+            description=WRITE_FILE,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": _PATH,
+                    "content": {"type": "string", "description": "The complete new content"},
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+            run=partial(write_file, root),
+            kind="write",
+            preview=partial(preview_write, root),
+        ),
+        Tool(
+            name="edit_file",
+            description=EDIT_FILE,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "path": _PATH,
+                    "old_str": {"type": "string", "description": "The exact text to replace"},
+                    "new_str": {"type": "string", "description": "The text to put in its place"},
+                },
+                "required": ["path", "old_str", "new_str"],
+                "additionalProperties": False,
+            },
+            run=partial(edit_file, root),
+            kind="write",
+            preview=partial(preview_edit, root),
         ),
     ]

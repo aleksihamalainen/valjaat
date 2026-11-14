@@ -7,7 +7,7 @@
 | 0. Scaffold | done |
 | 1. Chat | done |
 | 2. Agent loop, read-only | done |
-| 3. Editing and approvals | not started |
+| 3. Editing and approvals | done |
 | 4. Bash | not started |
 | 5. Robustness | not started |
 | 6. Definition of done | not started |
