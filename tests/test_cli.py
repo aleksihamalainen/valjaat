@@ -149,7 +149,7 @@ def test_approve_shows_the_diff_and_asks_again_until_it_understands() -> None:
     call = ToolCall("t1", "write_file", {"path": "a.txt", "content": "new"})
     diff = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new"
 
-    decision = Decision("ask", "write_file changes files")
+    decision = Decision("ask", "write_file changes files", "write_file")
 
     answer = TerminalUI(target, read).approve(call, decision, diff)
 
@@ -168,10 +168,27 @@ def test_approve_does_not_accept_always_when_it_is_not_offered() -> None:
         return replies.pop(0)
 
     call = ToolCall("t1", "read_file", {"path": ".env"})
-    decision = Decision("ask", ".env may contain secrets", can_always=False)
+    decision = Decision("ask", ".env may contain secrets")
 
     assert TerminalUI(console(), read).approve(call, decision, None) == "yes"
     assert prompts == ["  .env may contain secrets. Allow? [y]es, [n]o: "] * 2
+
+
+def test_approve_says_what_always_covers_for_a_command() -> None:
+    prompts: list[str] = []
+
+    def read(prompt: str) -> str:
+        prompts.append(prompt)
+        return "y"
+
+    call = ToolCall("t1", "bash", {"command": "pytest"})
+    decision = Decision("ask", "bash runs a command", "this exact command")
+    target = console()
+
+    assert TerminalUI(target, read).approve(call, decision, "$ pytest") == "yes"
+    assert output(target) == "  $ pytest\n"
+    options = "[y]es, [n]o, [a]lways for this exact command"
+    assert prompts == [f"  bash runs a command. Allow? {options}: "]
 
 
 def test_approve_treats_end_of_input_as_no() -> None:

@@ -25,8 +25,9 @@ class Decision:
     verdict: Literal["allow", "ask", "deny"]
     # For "ask", why the developer is being asked. For "deny", the error the model sees.
     reason: str = ""
-    # Whether "always" is offered. Secret files ask every time, so it never is for them.
-    can_always: bool = True
+    # For "ask", what answering "always" would allow, or None if it isn't offered.
+    # Secret files ask every time, so it never is for them.
+    always_for: str | None = None
 
 
 @dataclass
@@ -34,23 +35,34 @@ class Approvals:
     """Decides whether a tool call may run. Holds the grants the developer made this session."""
 
     root: Path
-    _granted: set[str] = field(default_factory=set)
+    _granted_tools: set[str] = field(default_factory=set)
+    # Commands are granted one exact string at a time. "pytest" says nothing about "pytest; rm".
+    _granted_commands: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         self.root = self.root.resolve()
 
     def decide(self, tool: Tool, input: dict[str, Any]) -> Decision:
+        if tool.kind == "command":
+            # Commands can't be confined or checked for secrets, so the developer judges each.
+            if input["command"] in self._granted_commands:
+                return Decision("allow")
+            return Decision("ask", f"{tool.name} runs a command", "this exact command")
         shown: str = input.get("path", ".")
         try:
             path = resolve_inside(self.root, shown)
         except ToolError as error:
             return Decision("deny", str(error))
         if is_sensitive(self.root, path):
-            return Decision("ask", f"{shown} may contain secrets", can_always=False)
-        if tool.kind == "read" or tool.name in self._granted:
+            return Decision("ask", f"{shown} may contain secrets")
+        if tool.kind == "read" or tool.name in self._granted_tools:
             return Decision("allow")
-        return Decision("ask", f"{tool.name} changes files")
+        return Decision("ask", f"{tool.name} changes files", tool.name)
 
-    def grant(self, tool: Tool) -> None:
-        """Allow this tool for the rest of the session, except on secret files."""
-        self._granted.add(tool.name)
+    def grant(self, tool: Tool, input: dict[str, Any]) -> None:
+        """Allow this call for the rest of the session: the exact command, or the file tool
+        everywhere except secret files."""
+        if tool.kind == "command":
+            self._granted_commands.add(input["command"])
+        else:
+            self._granted_tools.add(tool.name)

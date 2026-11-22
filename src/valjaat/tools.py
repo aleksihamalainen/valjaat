@@ -1,4 +1,8 @@
+import contextlib
 import difflib
+import os
+import signal
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -9,6 +13,10 @@ DEFAULT_READ_LINES = 2000
 MAX_LINE_CHARS = 2000
 MAX_OUTPUT_CHARS = 50_000
 MAX_LIST_ENTRIES = 1000
+DEFAULT_TIMEOUT_S = 120
+MAX_TIMEOUT_S = 600
+# How long to keep reading after a kill. A process that left the group can hold the pipe open.
+KILL_GRACE_S = 5
 
 _SCHEMA_TYPES: dict[str, type] = {"string": str, "integer": int}
 
@@ -24,8 +32,9 @@ class Tool:
     input_schema: dict[str, Any]
     run: Callable[[dict[str, Any]], str]
     # Read and write tools are file tools: they take a "path" input, which approvals check.
-    kind: Literal["read", "write"] = "read"
-    # Shows what run() would change, without changing anything. Used in approval prompts.
+    # Command tools take a "command" input instead.
+    kind: Literal["read", "write", "command"] = "read"
+    # Shows what run() would do, without doing it. Used in approval prompts.
     preview: Callable[[dict[str, Any]], str] | None = None
 
 
@@ -49,6 +58,8 @@ def validate(schema: dict[str, Any], value: dict[str, Any]) -> str | None:
             return f"'{name}' must be of type {spec['type']}"
         if "minimum" in spec and field_value < spec["minimum"]:
             return f"'{name}' must be at least {spec['minimum']}"
+        if "maximum" in spec and field_value > spec["maximum"]:
+            return f"'{name}' must be at most {spec['maximum']}"
     return None
 
 
@@ -214,6 +225,72 @@ def edit_file(root: Path, input: dict[str, Any]) -> str:
     return f"Edited {input['path']}."
 
 
+def command_env() -> dict[str, str]:
+    """The environment for commands: ours, minus the API key."""
+    env = dict(os.environ)
+    env.pop("ANTHROPIC_API_KEY", None)
+    return env
+
+
+def cap_output(text: str) -> str:
+    """Keep the start and the end, where commands usually put what matters."""
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    half = MAX_OUTPUT_CHARS // 2
+    omitted = len(text) - 2 * half
+    return (
+        f"{text[:half]}\n[{omitted} characters omitted from the middle. To see them, "
+        f"send the output to a file and read it, or filter it.]\n{text[-half:]}"
+    )
+
+
+def _decode(output: bytes) -> str:
+    return cap_output(output.decode("utf-8", errors="replace").rstrip("\n"))
+
+
+def _kill_group(process: subprocess.Popen[bytes]) -> None:
+    # The command runs in its own process group, so this also kills anything it started.
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGKILL)
+
+
+def bash(root: Path, input: dict[str, Any]) -> str:
+    timeout: int = input.get("timeout_s", DEFAULT_TIMEOUT_S)
+    with subprocess.Popen(
+        ["bash", "-c", input["command"]],
+        cwd=root,
+        env=command_env(),
+        # A command waiting for input would hang until the timeout. This makes it fail fast.
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    ) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(process)
+            try:
+                output, _ = process.communicate(timeout=KILL_GRACE_S)
+            except subprocess.TimeoutExpired as error:
+                output = error.output or b""
+            shown = _decode(output) or "[no output]"
+            message = f"The command timed out after {timeout}s and was killed.\n{shown}"
+            raise ToolError(message) from None
+        except BaseException:
+            # Ctrl-C reaches only our process group, so without this the command keeps running.
+            _kill_group(process)
+            raise
+    code = process.returncode
+    status = f"[exit code {code}]" if code >= 0 else f"[killed by signal {-code}]"
+    return f"{_decode(output) or '[no output]'}\n{status}"
+
+
+def preview_bash(input: dict[str, Any]) -> str:
+    # The tool call line in the terminal is shortened, so the approval shows the whole command.
+    return f"$ {input['command']}"
+
+
 READ_FILE = """\
 Read a UTF-8 text file in the working directory. Use this to look at code, config and docs \
 before answering questions about them or changing them. Each line is prefixed with its line \
@@ -235,6 +312,15 @@ match the file exactly, including whitespace and indentation, and must occur exa
 include surrounding lines to make it unique. Do not include the line-number prefixes from \
 read_file. Read the file before editing it. The developer sees a diff and must approve the \
 edit, and may deny it."""
+
+BASH = f"""\
+Run a bash command in the working directory, for example to run tests, build, use git or \
+search with rg. Use read_file, list_dir, write_file and edit_file for files instead. Each \
+call starts a new shell, so cd and variables don't carry over. stdin is closed, so \
+interactive commands fail: pass flags that make them non-interactive. The result has \
+stdout and stderr combined, then the exit code. Long output keeps its start and end and \
+says how much was left out. Commands time out after {DEFAULT_TIMEOUT_S} seconds by default. \
+The developer sees the command and must approve it, and may deny it."""
 
 _PATH = {"type": "string", "description": "Path relative to the working directory"}
 
@@ -312,5 +398,27 @@ def make_tools(root: Path) -> list[Tool]:
             run=partial(edit_file, root),
             kind="write",
             preview=partial(preview_edit, root),
+        ),
+        Tool(
+            name="bash",
+            description=BASH,
+            input_schema={
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "The command to run"},
+                    "timeout_s": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_TIMEOUT_S,
+                        "description": f"Seconds before the command is killed. "
+                        f"Default {DEFAULT_TIMEOUT_S}",
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+            run=partial(bash, root),
+            kind="command",
+            preview=preview_bash,
         ),
     ]

@@ -259,7 +259,7 @@ def test_reading_a_secret_asks_first(tmp_path: Path, fake_provider) -> None:
 
     assert history[2] == user([ToolResult("t1", "     1\tSECRET=1")])
     [(_, _, decision, preview)] = approvals_asked(ui)
-    assert decision == Decision("ask", ".env may contain secrets", can_always=False)
+    assert decision == Decision("ask", ".env may contain secrets")
     assert preview is None
 
 
@@ -281,6 +281,46 @@ def test_a_write_outside_is_denied_without_asking(tmp_path: Path, fake_provider)
     denied = ToolResult("t1", "../x is outside the working directory.", is_error=True)
     assert history[2] == user([denied])
     assert approvals_asked(ui) == []
+
+
+def bash_call(id: str, command: str) -> ToolCall:
+    return ToolCall(id, "bash", {"command": command})
+
+
+def test_an_approved_command_runs_and_its_output_reaches_the_model(
+    tmp_path: Path, fake_provider
+) -> None:
+    history, ui = run_tools(tmp_path, [bash_call("t1", "echo hi; exit 1")], ["yes"], fake_provider)
+
+    assert history[2] == user([ToolResult("t1", "hi\n[exit code 1]")])
+    [(_, _, decision, preview)] = approvals_asked(ui)
+    assert decision.always_for == "this exact command"
+    assert preview == "$ echo hi; exit 1"
+
+
+def test_always_for_a_command_still_asks_for_other_commands(tmp_path: Path, fake_provider) -> None:
+    calls = [bash_call("t1", "true"), bash_call("t2", "true"), bash_call("t3", "touch x")]
+
+    _, ui = run_tools(tmp_path, calls, ["always", "no"], fake_provider)
+
+    assert [event[3] for event in approvals_asked(ui)] == ["$ true", "$ touch x"]
+    assert not (tmp_path / "x").exists()
+
+
+@pytest.mark.live
+def test_live_model_runs_a_command(tmp_path: Path) -> None:
+    tools = make_tools(tmp_path)
+    provider = AnthropicProvider("claude-sonnet-5-5", "low", "Use your tools.", tools)
+    history: list[Message] = [
+        user("Use bash to run `echo $((6 * 7))` and tell me the number it printed.")
+    ]
+    ui = ScriptedUI(answers=["yes"] * 5)
+
+    run_turn(history, provider, tools, Approvals(tmp_path), ui)
+
+    assert any(event[0] == "approve" and event[1] == "bash" for event in ui.events)
+    final = history[-1].content
+    assert any(isinstance(b, TextBlock) and "42" in b.text for b in final)
 
 
 @pytest.mark.live

@@ -31,25 +31,27 @@ SECRET = "may contain secrets"
         ("list_dir", None, Decision("allow")),
         ("list_dir", "sub", Decision("allow")),
         # Writes ask, and offer "always".
-        ("write_file", "a.txt", Decision("ask", "write_file changes files")),
-        ("edit_file", "a.txt", Decision("ask", "edit_file changes files")),
+        ("write_file", "a.txt", Decision("ask", "write_file changes files", "write_file")),
+        ("edit_file", "a.txt", Decision("ask", "edit_file changes files", "edit_file")),
         # Secret files ask even for reads, and never offer "always".
-        ("read_file", ".env", Decision("ask", f".env {SECRET}", can_always=False)),
-        ("read_file", ".env.local", Decision("ask", f".env.local {SECRET}", can_always=False)),
-        ("read_file", "certs/server.pem", Decision("ask", f"certs/server.pem {SECRET}", False)),
-        ("read_file", "id_ed25519", Decision("ask", f"id_ed25519 {SECRET}", can_always=False)),
-        ("read_file", ".git/config", Decision("ask", f".git/config {SECRET}", can_always=False)),
-        ("list_dir", ".git", Decision("ask", f".git {SECRET}", can_always=False)),
-        ("write_file", ".env", Decision("ask", f".env {SECRET}", can_always=False)),
+        ("read_file", ".env", Decision("ask", f".env {SECRET}")),
+        ("read_file", ".env.local", Decision("ask", f".env.local {SECRET}")),
+        ("read_file", "certs/server.pem", Decision("ask", f"certs/server.pem {SECRET}")),
+        ("read_file", "id_ed25519", Decision("ask", f"id_ed25519 {SECRET}")),
+        ("read_file", ".git/config", Decision("ask", f".git/config {SECRET}")),
+        ("list_dir", ".git", Decision("ask", f".git {SECRET}")),
+        ("write_file", ".env", Decision("ask", f".env {SECRET}")),
         # The check runs on the resolved path, so a symlink to a secret asks too.
-        ("read_file", "harmless.txt", Decision("ask", f"harmless.txt {SECRET}", False)),
+        ("read_file", "harmless.txt", Decision("ask", f"harmless.txt {SECRET}")),
+        # Commands always ask, and "always" covers only that exact command.
+        ("bash", None, Decision("ask", "bash runs a command", "this exact command")),
         # Anything outside the working directory is denied.
         ("read_file", "../x", Decision("deny", "../x is outside the working directory.")),
         ("write_file", "/etc/x", Decision("deny", "/etc/x is outside the working directory.")),
     ],
 )
 def test_decide(root: Path, name: str, path: str | None, expected: Decision) -> None:
-    input = {} if path is None else {"path": path}
+    input = {"command": "ls"} if name == "bash" else {} if path is None else {"path": path}
 
     assert Approvals(root).decide(tool(root, name), input) == expected
 
@@ -58,7 +60,7 @@ def test_always_allows_that_tool_for_the_session(root: Path) -> None:
     approvals = Approvals(root)
     write, edit = tool(root, "write_file"), tool(root, "edit_file")
 
-    approvals.grant(write)
+    approvals.grant(write, {"path": "a.txt"})
 
     assert approvals.decide(write, {"path": "b.txt"}) == Decision("allow")
     # The grant is per tool...
@@ -66,3 +68,14 @@ def test_always_allows_that_tool_for_the_session(root: Path) -> None:
     # ...and never covers secret files or the outside.
     assert approvals.decide(write, {"path": ".env"}).verdict == "ask"
     assert approvals.decide(write, {"path": "../x"}).verdict == "deny"
+
+
+def test_always_allows_only_that_exact_command(root: Path) -> None:
+    approvals = Approvals(root)
+    bash = tool(root, "bash")
+
+    approvals.grant(bash, {"command": "pytest"})
+
+    assert approvals.decide(bash, {"command": "pytest"}) == Decision("allow")
+    assert approvals.decide(bash, {"command": "pytest; rm -rf ."}).verdict == "ask"
+    assert approvals.decide(tool(root, "write_file"), {"path": "a.txt"}).verdict == "ask"

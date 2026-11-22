@@ -8,7 +8,7 @@
 | 1. Chat | done |
 | 2. Agent loop, read-only | done |
 | 3. Editing and approvals | done |
-| 4. Bash | not started |
+| 4. Bash | done |
 | 5. Robustness | not started |
 | 6. Definition of done | not started |
 
@@ -175,6 +175,10 @@ Checked against SDK 2.3.0 and the live API in Step 2:
 - Top-level `cache_control` and `eager_input_streaming` work together on `client.messages.stream`.
 - Thinking blocks survive `model_dump` and replay without signature errors across a multi-step tool run.
 - The model often skips thinking entirely on easy tasks, even at `high` effort. The live replay test therefore uses a chained arithmetic puzzle at `max` effort.
+
+Checked in Step 4:
+- The API accepts `maximum` in a tool's input schema alongside `eager_input_streaming`. Our own `validate()` enforces it, since the server doesn't.
+- `subprocess` keeps partial output across repeated `communicate()` calls after a timeout, so output from before a kill is not lost.
 
 ## End-to-end verification
 

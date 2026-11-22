@@ -26,10 +26,11 @@ def system_prompt(root: Path) -> str:
 You are Valjaat, a coding assistant working with a developer in their terminal.
 
 The working directory is {root}. Your tools can list directories, read files, and create \
-and edit files inside it; paths are relative to it. You cannot run commands yet.
+and edit files inside it; paths are relative to it. You can also run bash commands there, \
+for example to run tests.
 
-The developer approves each change to a file. If they deny one, don't retry it unchanged: \
-adapt, or ask them what they want instead.
+The developer approves each change to a file and each command. If they deny one, don't \
+retry it unchanged: adapt, or ask them what they want instead.
 
 Look at the relevant code before answering questions about it or changing it. Be direct and \
 concise."""
@@ -83,7 +84,9 @@ class TerminalUI:
                 header = line.startswith(("+++", "---"))
                 style = "bold" if header else _DIFF_STYLES.get(line[:1])
                 self._console.print(f"  {line}", style=style, markup=False, highlight=False)
-        options = f"[y]es, [n]o, [a]lways for {call.name}" if decision.can_always else "[y]es, [n]o"
+        options = "[y]es, [n]o"
+        if decision.always_for is not None:
+            options += f", [a]lways for {decision.always_for}"
         question = f"  {decision.reason}. Allow? {options}: "
         while True:
             try:
@@ -91,7 +94,7 @@ class TerminalUI:
             except EOFError:
                 return "no"
             answer = _ANSWERS.get(reply[:1])
-            if answer is not None and (answer != "always" or decision.can_always):
+            if answer is not None and (answer != "always" or decision.always_for is not None):
                 return answer
 
     def on_tool_result(self, call: ToolCall, result: ToolResult) -> None:

@@ -68,12 +68,14 @@ Between validation and running, `loop.execute()` asks `Approvals.decide()` about
 | `read_file`, `list_dir` | **allow** |
 | `write_file`, `edit_file` already granted with `a` | **allow** |
 | `write_file`, `edit_file` | **ask** |
+| `bash`, exact command already granted with `a` | **allow** |
+| `bash` | **ask**, showing the whole command |
 
 On **ask**, the loop first calls the tool's `preview`, which works out the change and returns a unified diff without writing anything. Then it calls `AgentUI.approve()`, which shows the diff and returns `yes`, `no` or `always`:
 
 - `yes` runs the call once.
 - `no` returns an error result, *"The developer denied this edit_file call."*, and the loop moves on to the next call. The model reads the denial and adapts, and the system prompt tells it not to retry the same change unchanged.
-- `always` runs the call and grants that tool for the session. The loop ignores it if the prompt didn't offer it.
+- `always` runs the call and grants it for the session. The loop ignores it if the prompt didn't offer it. `Decision.always_for` says what the grant covers, and the prompt shows it: a whole file tool (except on secret files), or one exact bash command.
 
 An edit that can't apply (no match, or several) fails in `preview`, so the developer is never asked to approve something that would fail anyway.
 
@@ -82,3 +84,22 @@ An edit that can't apply (no match, or several) fails in `preview`, so the devel
 `old_str` must occur exactly once. No match and many matches are both errors, and each message tells the model what to do next: re-read the file, or include more surrounding lines. Replacing the first of several matches would silently edit the wrong place.
 
 Files are read and written with `newline=""`, so `\r\n` line endings survive an edit unchanged.
+
+## How `bash` runs
+
+`tools.bash()` runs `bash -c <command>` in the working directory with `subprocess.Popen`:
+
+- **Its own process group** (`start_new_session=True`). On a timeout, `os.killpg` kills the shell and everything it started, so a `sleep 60 &` doesn't outlive the call. Ctrl-C goes only to Valjaat's process group, so the tool kills the command's group itself before passing the interrupt on.
+- **No stdin.** A command that waits for input gets end-of-file and fails at once instead of hanging until the timeout.
+- **Clean environment.** A copy of ours, minus `ANTHROPIC_API_KEY`.
+- **Timeout.** 120 seconds by default, `timeout_s` up to 600. A timeout is an error result that still includes the output so far.
+- **One output stream.** stdout and stderr are combined, so their lines stay in order, then `[exit code N]`. A failing exit code is a normal result, not an error: a failing `pytest` is information the model asked for.
+- **Capped output.** Over 50,000 characters, the middle is cut and the result says how much is missing. The start and the end are kept, because that is where commands usually put what matters, such as pytest's summary.
+
+Bytes that aren't UTF-8 are replaced, so binary output can't crash the tool.
+
+### Why "always" matches the exact command
+
+`a` for `bash` grants only the string that was approved. Matching a prefix or a program name would be easy to get around: `pytest; rm -rf ~` starts with `pytest`. So repeated runs of the same test command stop asking, and anything else asks again.
+
+**Bash is not sandboxed.** An approved command runs as you, with your access to the whole machine. File confinement and the secret-file checks don't apply to it, so `cat .env` is only caught by you reading the prompt. The approval shows the whole command, even when the tool-call line above it is shortened.

@@ -1,3 +1,5 @@
+import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +35,10 @@ def edit(root: Path, **input: Any) -> str:
     return tool(root, "edit_file").run(input)
 
 
+def bash(root: Path, command: str, **input: Any) -> str:
+    return tool(root, "bash").run({"command": command, **input})
+
+
 def preview(root: Path, name: str, **input: Any) -> str:
     preview = tool(root, name).preview
     assert preview is not None
@@ -55,8 +61,17 @@ READ_SCHEMA = tool(Path("."), "read_file").input_schema
         ({"path": "a", "extra": 1}, "unknown field 'extra'"),
     ],
 )
-def test_validate(value: dict[str, Any], problem: str | None) -> None:
+def test_validate_read_file(value: dict[str, Any], problem: str | None) -> None:
     assert validate(READ_SCHEMA, value) == problem
+
+
+def test_validate_checks_the_maximum() -> None:
+    schema = tool(Path("."), "bash").input_schema
+
+    assert validate(schema, {"command": "ls", "timeout_s": 600}) is None
+    assert (
+        validate(schema, {"command": "ls", "timeout_s": 601}) == "'timeout_s' must be at most 600"
+    )
 
 
 def test_read_file_numbers_lines(tmp_path: Path) -> None:
@@ -283,3 +298,70 @@ def test_edit_file_keeps_windows_line_endings(tmp_path: Path) -> None:
     edit(tmp_path, path="a.txt", old_str="two", new_str="three")
 
     assert (tmp_path / "a.txt").read_bytes() == b"one\r\nthree\r\n"
+
+
+def test_bash_reports_output_and_exit_code(tmp_path: Path) -> None:
+    assert bash(tmp_path, "echo out; echo err >&2") == "out\nerr\n[exit code 0]"
+    assert bash(tmp_path, "exit 3") == "[no output]\n[exit code 3]"
+
+
+def test_bash_runs_in_the_working_directory(tmp_path: Path) -> None:
+    assert bash(tmp_path, "pwd") == f"{tmp_path.resolve()}\n[exit code 0]"
+
+
+def test_bash_has_no_stdin(tmp_path: Path) -> None:
+    # With stdin inherited, cat would wait for input until the timeout.
+    assert bash(tmp_path, "cat", timeout_s=5) == "[no output]\n[exit code 0]"
+
+
+def test_bash_hides_the_api_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-secret")
+    monkeypatch.setenv("VALJAAT_TEST", "kept")
+
+    output = bash(tmp_path, "env")
+
+    assert "sk-secret" not in output
+    assert "VALJAAT_TEST=kept" in output
+
+
+def test_bash_timeout_kills_the_command_and_its_children(tmp_path: Path) -> None:
+    # The child writes its pid and waits; the shell waits for it, so both outlive the timeout.
+    with pytest.raises(ToolError, match="timed out after 1s") as error:
+        bash(tmp_path, "echo started; sleep 60 & echo $! > pid; wait", timeout_s=1)
+
+    assert "started" in str(error.value)
+    child = int((tmp_path / "pid").read_text())
+    assert not _alive(child)
+
+
+def _alive(pid: int) -> bool:
+    # The killed child is reaped by init, which can take a moment.
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def test_bash_caps_output_but_keeps_both_ends(tmp_path: Path) -> None:
+    output = bash(
+        tmp_path, f"echo first; head -c {MAX_OUTPUT_CHARS} /dev/zero | tr '\\0' x; echo; echo last"
+    )
+
+    assert len(output) < MAX_OUTPUT_CHARS + 200
+    assert output.startswith("first\n")
+    assert output.endswith("last\n[exit code 0]")
+    assert "characters omitted from the middle" in output
+
+
+def test_bash_replaces_bytes_that_are_not_utf8(tmp_path: Path) -> None:
+    assert bash(tmp_path, r"printf 'a\xffb'") == "a\ufffdb\n[exit code 0]"
+
+
+def test_bash_preview_shows_the_whole_command(tmp_path: Path) -> None:
+    assert (
+        preview(tmp_path, "bash", command="pytest -q\n&& echo done") == "$ pytest -q\n&& echo done"
+    )

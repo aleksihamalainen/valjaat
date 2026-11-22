@@ -92,8 +92,8 @@ def execute(
             answer = ui.approve(call, decision, preview)
             if answer == "no":
                 return ToolResult(call.id, f"The developer denied this {call.name} call.", True)
-            if answer == "always" and decision.can_always:
-                approvals.grant(tool)
+            if answer == "always" and decision.always_for is not None:
+                approvals.grant(tool, call.input)
         return ToolResult(call.id, tool.run(call.input))
     except ToolError as error:
         return ToolResult(call.id, str(error), True)
