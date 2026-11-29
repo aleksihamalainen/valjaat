@@ -1,5 +1,6 @@
 import argparse
 import readline  # noqa: F401  # imported for its side effect: line editing in input()
+import sys
 from collections.abc import Callable, Sequence
 from importlib.metadata import version
 from pathlib import Path
@@ -8,16 +9,18 @@ from typing import Literal, get_args
 from rich.console import Console
 
 from valjaat.approvals import Approvals, Decision
-from valjaat.loop import Answer, Provider, run_turn
-from valjaat.messages import Message, ProviderError, ToolCall, ToolResult, Turn, user
+from valjaat.loop import Answer, Outcome, Provider, run_turn
+from valjaat.messages import Message, ProviderError, ToolCall, ToolResult, Turn, Usage, user
 from valjaat.providers.anthropic import AnthropicProvider, Effort
 from valjaat.tools import Tool, make_tools
+from valjaat.transcript import Transcript, default_path
 
 DEFAULT_MODEL = "claude-sonnet-5-5"
 DEFAULT_EFFORT = "medium"
 MAX_SHOWN_VALUE = 60
 _ANSWERS: dict[str, Answer] = {"y": "yes", "n": "no", "a": "always"}
 _DIFF_STYLES = {"+": "green", "-": "red", "@": "cyan"}
+_EXIT_CODES: dict[Outcome | None, int] = {"done": 0, "interrupted": 130}
 
 
 def system_prompt(root: Path) -> str:
@@ -41,12 +44,35 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--version", action="version", version=f"valjaat {version('valjaat')}")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--effort", choices=get_args(Effort), default=DEFAULT_EFFORT)
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        help="run this one prompt and exit; without a terminal, anything that asks is denied",
+    )
     return parser.parse_args(argv)
 
 
 def _shorten(value: object) -> str:
     text = str(value).replace("\n", "⏎")
     return text if len(text) <= MAX_SHOWN_VALUE else text[: MAX_SHOWN_VALUE - 1] + "…"
+
+
+def describe_usage(usage: Usage) -> str:
+    # The API counts cached input separately from input_tokens, so the total is the sum.
+    total = usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+    cache = f"{usage.cache_read_tokens:,} read from cache, {usage.cache_write_tokens:,} written"
+    return f"[tokens: {total:,} in ({cache}), {usage.output_tokens:,} out]"
+
+
+def describe_stop(turn: Turn) -> str:
+    match turn.stop_reason:
+        case "refusal":
+            why = f" ({turn.stop_detail})" if turn.stop_detail else ""
+            return f"[The model declined{why}. Its reply was discarded. Rephrase to carry on.]"
+        case "max_tokens":
+            return "[The reply hit the output token limit and was discarded. Ask for less at once.]"
+        case reason:
+            return f"[The reply stopped early ({reason}) and was discarded.]"
 
 
 def describe_call(call: ToolCall) -> str:
@@ -60,6 +86,7 @@ class TerminalUI:
         self._read = read
         # What kind of streamed output, if any, is on the current unfinished line.
         self._open_line: Literal["text", "thinking"] | None = None
+        self._turn_usage = Usage()
 
     def _start(self, kind: Literal["text", "thinking"] | None) -> None:
         if self._open_line is not None and self._open_line != kind:
@@ -107,10 +134,16 @@ class TerminalUI:
             self._console.print(f"  ✓ {lines} {unit}", style="dim", markup=False)
 
     def on_stop(self, turn: Turn) -> None:
-        self.error(f"[reply stopped: {turn.stop_reason}]")
+        self.error(describe_stop(turn))
 
     def on_step_limit(self, max_steps: int) -> None:
         self.error(f"[stopped after {max_steps} steps without finishing]")
+
+    def on_usage(self, usage: Usage) -> None:
+        self._turn_usage += usage
+
+    def on_interrupt(self) -> None:
+        self.error("[interrupted]")
 
     def error(self, message: str) -> None:
         self._start(None)
@@ -118,6 +151,32 @@ class TerminalUI:
 
     def end_turn(self) -> None:
         self._start(None)
+        if self._turn_usage != Usage():
+            shown = describe_usage(self._turn_usage)
+            self._console.print(shown, style="dim", markup=False, highlight=False)
+        self._turn_usage = Usage()
+
+
+def take_turn(
+    history: list[Message],
+    provider: Provider,
+    tools: Sequence[Tool],
+    approvals: Approvals,
+    ui: TerminalUI,
+    transcript: Transcript | None,
+) -> Outcome | None:
+    """Run one user turn and report how it ended. None means the request failed."""
+    try:
+        return run_turn(history, provider, tools, approvals, ui)
+    except ProviderError as error:
+        # A failed request leaves history as it is, because history is append-only.
+        # The next prompt simply follows it.
+        ui.error(str(error))
+        return None
+    finally:
+        ui.end_turn()
+        if transcript is not None:
+            transcript.sync(history)
 
 
 def repl(
@@ -126,30 +185,60 @@ def repl(
     approvals: Approvals,
     read: Callable[[str], str],
     console: Console,
+    transcript: Transcript | None = None,
 ) -> None:
     history: list[Message] = []
     ui = TerminalUI(console, read)
     try:
         while True:
             prompt = read("> ").strip()
-            if not prompt:
-                continue
-
-            # A failed request leaves history as it is, because history is append-only.
-            # The next prompt simply follows it.
-            history.append(user(prompt))
-            try:
-                run_turn(history, provider, tools, approvals, ui)
-            except ProviderError as error:
-                ui.error(str(error))
-            ui.end_turn()
+            if prompt:
+                history.append(user(prompt))
+                take_turn(history, provider, tools, approvals, ui, transcript)
     except EOFError, KeyboardInterrupt:
+        # Ctrl-C mid-turn only ends the turn. At the prompt, it ends the session.
         console.out("")
+
+
+def run_once(
+    prompt: str,
+    provider: Provider,
+    tools: Sequence[Tool],
+    approvals: Approvals,
+    read: Callable[[str], str],
+    console: Console,
+    transcript: Transcript | None = None,
+) -> int:
+    """Run a single prompt and return the exit code: 0 only if the model finished."""
+    ui = TerminalUI(console, read)
+    outcome = take_turn([user(prompt)], provider, tools, approvals, ui, transcript)
+    return _EXIT_CODES.get(outcome, 1)
 
 
 def main() -> None:
     args = parse_args()
     root = Path.cwd().resolve()
     tools = make_tools(root)
-    provider = AnthropicProvider(args.model, args.effort, system_prompt(root), tools)
-    repl(provider, tools, Approvals(root), input, Console())
+    system = system_prompt(root)
+    provider = AnthropicProvider(args.model, args.effort, system, tools)
+    setup = {
+        "model": args.model,
+        "effort": args.effort,
+        "system": system,
+        "tools": [
+            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            for t in tools
+        ],
+    }
+    transcript = Transcript(default_path(), provider, setup)
+    # With -p and no terminal there is no one to answer a prompt, so asking means denying.
+    approvals = Approvals(root, interactive=args.prompt is None or sys.stdin.isatty())
+    console = Console()
+    try:
+        if args.prompt is not None:
+            code = run_once(args.prompt, transcript, tools, approvals, input, console, transcript)
+            sys.exit(code)
+        console.print(f"Transcript: {transcript.path}", style="dim", markup=False, highlight=False)
+        repl(transcript, tools, approvals, input, console, transcript)
+    finally:
+        transcript.close()

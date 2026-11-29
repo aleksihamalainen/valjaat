@@ -9,7 +9,7 @@
 | 2. Agent loop, read-only | done |
 | 3. Editing and approvals | done |
 | 4. Bash | done |
-| 5. Robustness | not started |
+| 5. Robustness | done |
 | 6. Definition of done | not started |
 
 ## Context
@@ -179,6 +179,11 @@ Checked against SDK 2.3.0 and the live API in Step 2:
 Checked in Step 4:
 - The API accepts `maximum` in a tool's input schema alongside `eager_input_streaming`. Our own `validate()` enforces it, since the server doesn't.
 - `subprocess` keeps partial output across repeated `communicate()` calls after a timeout, so output from before a kill is not lost.
+
+Checked in Step 5:
+- A streamed refusal's `stop_details` (category, explanation) arrives on `message_delta` and survives the SDK's final-message assembly.
+- Recovering from a refusal needs no API feature: the reply is discarded, the user message stays, and the next prompt follows it. Server-side refusal fallbacks are beta, so they stay out.
+- A real Ctrl-C mid-stream stops the request cleanly. The partial reply never enters the history.
 
 ## End-to-end verification
 

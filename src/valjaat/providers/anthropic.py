@@ -2,7 +2,7 @@ from collections.abc import Sequence
 from typing import Any, Literal, cast
 
 import anthropic
-from anthropic.types import ContentBlock, MessageParam, ToolParam
+from anthropic.types import ContentBlock, MessageParam, RefusalStopDetails, ToolParam
 from anthropic.types import Usage as ApiUsage
 
 from valjaat.loop import TextCallback
@@ -75,6 +75,14 @@ def usage_from_api(usage: ApiUsage) -> Usage:
     )
 
 
+def stop_detail_from_api(details: RefusalStopDetails | None) -> str | None:
+    # Informational only: either field, or the whole object, can be missing on a refusal.
+    if details is None:
+        return None
+    parts = [part for part in (details.category, details.explanation) if part]
+    return ": ".join(parts) or None
+
+
 class AnthropicProvider:
     def __init__(
         self,
@@ -142,4 +150,5 @@ class AnthropicProvider:
             blocks=[block_from_api(block) for block in reply.content],
             stop_reason=reply.stop_reason,
             usage=usage_from_api(reply.usage),
+            stop_detail=stop_detail_from_api(reply.stop_details),
         )

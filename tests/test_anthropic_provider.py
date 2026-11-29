@@ -6,7 +6,7 @@ from typing import Any
 import anthropic
 import httpx2
 import pytest
-from anthropic.types import RedactedThinkingBlock, ThinkingBlock
+from anthropic.types import RedactedThinkingBlock, RefusalStopDetails, ThinkingBlock
 from anthropic.types import TextBlock as ApiTextBlock
 from anthropic.types import ToolUseBlock as ApiToolUseBlock
 
@@ -25,6 +25,7 @@ from valjaat.providers.anthropic import (
     block_from_api,
     block_to_api,
     message_to_api,
+    stop_detail_from_api,
 )
 from valjaat.tools import make_tools
 
@@ -396,3 +397,31 @@ def test_unparseable_tool_input_becomes_a_provider_error() -> None:
 
     with pytest.raises(ProviderError, match="not valid JSON"):
         provider.complete([user("hi")], ignore, ignore)
+
+
+def test_refusal_details_reach_the_turn() -> None:
+    events = reply_events("refusal")
+    events[-2]["delta"]["stop_details"] = {
+        "type": "refusal",
+        "category": "cyber",
+        "explanation": "Looks like malware.",
+    }
+    provider = provider_with(lambda _: sse(*events))
+
+    turn = provider.complete([user("hi")], ignore, ignore)
+
+    assert turn.stop_detail == "cyber: Looks like malware."
+
+
+@pytest.mark.parametrize(
+    ("details", "expected"),
+    [
+        (None, None),
+        (RefusalStopDetails(type="refusal"), None),
+        (RefusalStopDetails(type="refusal", category="bio"), "bio"),
+    ],
+)
+def test_refusal_details_may_be_missing(
+    details: RefusalStopDetails | None, expected: str | None
+) -> None:
+    assert stop_detail_from_api(details) == expected

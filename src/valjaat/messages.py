@@ -60,6 +60,14 @@ class Usage:
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
 
+    def __add__(self, other: Usage) -> Usage:
+        return Usage(
+            self.input_tokens + other.input_tokens,
+            self.output_tokens + other.output_tokens,
+            self.cache_read_tokens + other.cache_read_tokens,
+            self.cache_write_tokens + other.cache_write_tokens,
+        )
+
 
 @dataclass(frozen=True)
 class Turn:
@@ -68,6 +76,8 @@ class Turn:
     blocks: list[Block]
     stop_reason: str | None
     usage: Usage = field(default_factory=Usage)
+    # Why a refusal happened, when the provider says.
+    stop_detail: str | None = None
 
     @property
     def incomplete(self) -> bool:

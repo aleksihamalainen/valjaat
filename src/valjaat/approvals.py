@@ -35,6 +35,8 @@ class Approvals:
     """Decides whether a tool call may run. Holds the grants the developer made this session."""
 
     root: Path
+    # False when no one can answer a prompt, as with -p and no terminal. Then "ask" is "deny".
+    interactive: bool = True
     _granted_tools: set[str] = field(default_factory=set)
     # Commands are granted one exact string at a time. "pytest" says nothing about "pytest; rm".
     _granted_commands: set[str] = field(default_factory=set)
@@ -43,6 +45,13 @@ class Approvals:
         self.root = self.root.resolve()
 
     def decide(self, tool: Tool, input: dict[str, Any]) -> Decision:
+        decision = self._decide(tool, input)
+        if decision.verdict == "ask" and not self.interactive:
+            reason = f"{decision.reason}, so it needs approval, but this run can't ask anyone"
+            return Decision("deny", f"Denied: {reason}. Continue without it.")
+        return decision
+
+    def _decide(self, tool: Tool, input: dict[str, Any]) -> Decision:
         if tool.kind == "command":
             # Commands can't be confined or checked for secrets, so the developer judges each.
             if input["command"] in self._granted_commands:

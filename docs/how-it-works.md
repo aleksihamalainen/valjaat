@@ -103,3 +103,49 @@ Bytes that aren't UTF-8 are replaced, so binary output can't crash the tool.
 `a` for `bash` grants only the string that was approved. Matching a prefix or a program name would be easy to get around: `pytest; rm -rf ~` starts with `pytest`. So repeated runs of the same test command stop asking, and anything else asks again.
 
 **Bash is not sandboxed.** An approved command runs as you, with your access to the whole machine. File confinement and the secret-file checks don't apply to it, so `cat .env` is only caught by you reading the prompt. The approval shows the whole command, even when the tool-call line above it is shortened.
+
+## What happens on Ctrl-C
+
+Ctrl-C raises `KeyboardInterrupt`, and `loop.run_turn()` catches it in the two places where it matters. In both cases the turn ends, the REPL goes back to the prompt, and the history is still valid to continue from. A Ctrl-C at the `>` prompt ends the session.
+
+- **While a reply streams:** the reply is unfinished, so nothing from it was added to the history. The turn simply stops.
+- **While tools run:** the reply with the tool calls is already in the history, and the API rejects a request where any call has no result. So every call still gets one: finished calls keep their real result, the call that was running is marked as interrupted and *may have partly taken effect*, and later calls are marked as not run. The model reads these on the next request.
+
+A Ctrl-C while an approval prompt waits for an answer takes the same path as one during a tool run. `bash` also kills its command's process group before passing the interrupt on, because the command runs in its own group and never sees the Ctrl-C.
+
+## Running one prompt with `-p`
+
+`valjaat -p "..."` runs one turn and exits. The exit code says how the turn ended: 0 if the model finished, 130 after Ctrl-C, and 1 if it was refused, cut off, hit the step limit or the request failed.
+
+If stdin is not a terminal, no one can answer an approval prompt. `Approvals(interactive=False)` then turns every "ask" into a "deny", with a reason the model reads: the call needed approval and this run can't ask anyone. Reads still run, and so do grants. Run `-p` in a terminal and it asks as usual.
+
+## When the model refuses
+
+A refusal is a normal reply with `stop_reason: "refusal"`. Like any incomplete reply, it is discarded and never runs a tool. When the API says why (`stop_details`, a category such as `cyber` and sometimes an explanation), the provider puts that on `Turn.stop_detail`, and the terminal shows it.
+
+Recovery needs nothing special. The refused user message stays in the history, because history is append-only, and the next prompt follows it, so the developer can rephrase and carry on. The API's own fallback to another model is a beta feature, so Valjaat doesn't use it.
+
+## Token counts
+
+The loop passes the usage of every request to `AgentUI.on_usage`, including replies that were discarded, since those cost tokens too. The terminal adds them up over the turn and prints one line at its end:
+
+```
+[tokens: 3,582 in (1,668 read from cache, 1,908 written), 225 out]
+```
+
+The API reports cached input separately from `input_tokens`, so total input is the sum of all three. Cache reads cost about a tenth of fresh input, and writes a little more than fresh input.
+
+## The transcript
+
+Every session writes a JSONL file to `~/.local/state/valjaat/transcripts/` (or under `$XDG_STATE_HOME`), and the REPL prints its path at start. It can hold secrets the agent read, so only you can read it (mode `0600`).
+
+`Transcript` wraps the provider, so it sees each request just as the model does. One JSON object per line:
+
+| `type` | When |
+|---|---|
+| `session` | First line: model, effort, system prompt and tool definitions |
+| `message` | Each history message, once, in order |
+| `reply` | After each request: stop reason, token usage, and for a refused or cut-off reply the `discarded` blocks, which never reach the history |
+| `error`, `interrupted` | A request that failed or was cancelled |
+
+Writing messages is simple because history is append-only: `sync()` writes everything after the last message it wrote. It runs before each request and at the end of each turn.

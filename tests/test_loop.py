@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 
 from valjaat.approvals import Approvals, Decision
-from valjaat.loop import Answer, run_turn
+from valjaat.loop import INTERRUPTED_PENDING, INTERRUPTED_RUNNING, Answer, run_turn
 from valjaat.messages import (
     Message,
     OpaqueBlock,
@@ -14,6 +14,7 @@ from valjaat.messages import (
     ToolCall,
     ToolResult,
     Turn,
+    Usage,
     assistant,
     user,
 )
@@ -25,6 +26,7 @@ from valjaat.tools import Tool, make_tools
 class ScriptedUI:
     answers: list[Answer] = field(default_factory=list)
     events: list[tuple[Any, ...]] = field(default_factory=list)
+    outcome: str | None = None
 
     def on_text(self, text: str) -> None:
         self.events.append(("text", text))
@@ -47,6 +49,12 @@ class ScriptedUI:
 
     def on_step_limit(self, max_steps: int) -> None:
         self.events.append(("limit", max_steps))
+
+    def on_usage(self, usage: Usage) -> None:
+        self.events.append(("usage", usage))
+
+    def on_interrupt(self) -> None:
+        self.events.append(("interrupt",))
 
 
 def echo(input: dict[str, Any]) -> str:
@@ -78,11 +86,18 @@ def says(text: str) -> Turn:
     return Turn([TextBlock(text)], "end_turn")
 
 
-def run(script: list[Turn | Exception], fake_provider, max_steps: int = 50):
+def interrupt(input: dict[str, Any]) -> str:
+    raise KeyboardInterrupt
+
+
+TOOLS.append(Tool("interrupt", "Gets Ctrl-C.", SCHEMA, interrupt))
+
+
+def run(script: list[Turn | BaseException], fake_provider, max_steps: int = 50):
     provider = fake_provider(script)
     history = [user("go")]
     ui = ScriptedUI()
-    run_turn(history, provider, TOOLS, Approvals(Path.cwd()), ui, max_steps)
+    ui.outcome = run_turn(history, provider, TOOLS, Approvals(Path.cwd()), ui, max_steps)
     return history, provider, ui
 
 
@@ -90,7 +105,8 @@ def test_a_reply_without_tool_calls_ends_the_turn(fake_provider) -> None:
     history, provider, ui = run([says("hi")], fake_provider)
 
     assert history == [user("go"), assistant([TextBlock("hi")])]
-    assert ui.events == [("text", "hi")]
+    assert ui.events == [("text", "hi"), ("usage", Usage())]
+    assert ui.outcome == "done"
 
 
 def test_tool_round_trip(fake_provider) -> None:
@@ -119,7 +135,7 @@ def test_several_calls_get_their_results_in_one_message_in_order(fake_provider) 
 @pytest.mark.parametrize(
     ("bad_call", "message"),
     [
-        (ToolCall("t1", "rm", {}), "Unknown tool 'rm'. Available: echo, crash"),
+        (ToolCall("t1", "rm", {}), "Unknown tool 'rm'. Available: echo, crash, interrupt"),
         (
             ToolCall("t1", "echo", {"word": 3}),
             "Invalid input for echo: 'word' must be of type string",
@@ -147,11 +163,12 @@ def test_real_tool_error_reaches_the_model(tmp_path: Path, fake_provider) -> Non
 
 
 def test_step_limit_stops_a_model_that_never_finishes(fake_provider) -> None:
-    script: list[Turn | Exception] = [asks(call(f"t{n}")) for n in range(3)]
+    script: list[Turn | BaseException] = [asks(call(f"t{n}")) for n in range(3)]
     history, provider, ui = run(script, fake_provider, max_steps=3)
 
     assert len(provider.requests) == 3
     assert ui.events[-1] == ("limit", 3)
+    assert ui.outcome == "step_limit"
     # Every call still got its result, so the history is valid to continue from.
     assert history[-1] == user([ToolResult("t2", "echo t2")])
 
@@ -165,6 +182,7 @@ def test_an_incomplete_reply_is_discarded_and_its_tools_never_run(
 
     assert history == [user("go")]
     assert ui.events[-1] == ("stop", stop_reason)
+    assert ui.outcome == "stopped"
     assert not any(event[0] == "call" for event in ui.events)
 
 
@@ -180,6 +198,45 @@ def test_complete_stop_reasons_are_accepted(stop_reason: str, fake_provider) -> 
     history, _, _ = run([Turn([TextBlock("hi")], stop_reason)], fake_provider)
 
     assert history[-1] == assistant([TextBlock("hi")])
+
+
+def test_usage_of_every_request_is_reported_even_when_discarded(fake_provider) -> None:
+    first, second = Usage(10, 1), Usage(20, 2, cache_read_tokens=5)
+    script: list[Turn | BaseException] = [
+        Turn([call("t1")], "tool_use", first),
+        Turn([TextBlock("no")], "refusal", second),
+    ]
+    _, _, ui = run(script, fake_provider)
+
+    assert [event[1] for event in ui.events if event[0] == "usage"] == [first, second]
+
+
+def test_ctrl_c_while_streaming_drops_the_partial_reply(fake_provider) -> None:
+    history, _, ui = run([KeyboardInterrupt()], fake_provider)
+
+    assert history == [user("go")]
+    assert ui.events == [("interrupt",)]
+    assert ui.outcome == "interrupted"
+
+
+def test_ctrl_c_during_tools_still_gives_every_call_a_result(fake_provider) -> None:
+    ask = asks(call("a"), call("b", "interrupt"), call("c"))
+    history, provider, ui = run([ask], fake_provider)
+
+    assert history == [
+        user("go"),
+        assistant(ask.blocks),
+        user(
+            [
+                ToolResult("a", "echo a"),
+                ToolResult("b", INTERRUPTED_RUNNING, is_error=True),
+                ToolResult("c", INTERRUPTED_PENDING, is_error=True),
+            ]
+        ),
+    ]
+    assert len(provider.requests) == 1
+    assert ui.events[-1] == ("interrupt",)
+    assert ui.outcome == "interrupted"
 
 
 def test_provider_errors_reach_the_caller(fake_provider) -> None:

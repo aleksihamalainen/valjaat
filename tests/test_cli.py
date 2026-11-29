@@ -1,4 +1,5 @@
 import io
+import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -6,17 +7,20 @@ import pytest
 from rich.console import Console
 
 from valjaat.approvals import Approvals, Decision
-from valjaat.cli import TerminalUI, parse_args, repl
+from valjaat.cli import TerminalUI, describe_stop, parse_args, repl, run_once
 from valjaat.messages import (
     OpaqueBlock,
     ProviderError,
     TextBlock,
     ToolCall,
+    ToolResult,
     Turn,
+    Usage,
     assistant,
     user,
 )
 from valjaat.tools import make_tools
+from valjaat.transcript import Transcript
 
 
 def scripted_input(*lines: str) -> Callable[[str], str]:
@@ -50,7 +54,11 @@ def test_version_flag_prints_version(capsys: pytest.CaptureFixture[str]) -> None
 def test_model_and_effort_defaults() -> None:
     args = parse_args([])
 
-    assert (args.model, args.effort) == ("claude-sonnet-5-5", "medium")
+    assert (args.model, args.effort, args.prompt) == ("claude-sonnet-5-5", "medium", None)
+
+
+def test_prompt_flag() -> None:
+    assert parse_args(["-p", "fix it"]).prompt == "fix it"
 
 
 def test_repl_sends_whole_history_each_turn(fake_provider) -> None:
@@ -103,7 +111,7 @@ def test_repl_discards_an_incomplete_reply(fake_provider) -> None:
 
     repl(provider, [], Approvals(Path.cwd()), scripted_input("first", "second"), target)
 
-    assert "reply stopped: refusal" in output(target)
+    assert "The model declined. Its reply was discarded." in output(target)
     assert provider.requests[1] == [user("first"), user("second")]
 
 
@@ -211,3 +219,101 @@ def test_long_tool_arguments_are_shortened(fake_provider, tmp_path: Path) -> Non
     assert shown.startswith("→ write_file path=a.txt content=line⏎line⏎")
     assert shown.endswith("…")
     assert (tmp_path / "a.txt").exists()
+
+
+@pytest.mark.parametrize(
+    ("turn", "expected"),
+    [
+        (
+            Turn([], "refusal", stop_detail="cyber: looks like malware"),
+            "[The model declined (cyber: looks like malware). Its reply was discarded. "
+            "Rephrase to carry on.]",
+        ),
+        (
+            Turn([], "max_tokens"),
+            "[The reply hit the output token limit and was discarded. Ask for less at once.]",
+        ),
+        (Turn([], "pause_turn"), "[The reply stopped early (pause_turn) and was discarded.]"),
+    ],
+)
+def test_stop_messages_say_why_and_what_next(turn: Turn, expected: str) -> None:
+    assert describe_stop(turn) == expected
+
+
+def test_token_counts_are_summed_over_the_turn(fake_provider) -> None:
+    ask = Turn([ToolCall("t1", "list_dir", {})], "tool_use", Usage(100, 10, 1000, 50))
+    done = Turn([TextBlock("ok")], "end_turn", Usage(200, 20, 1100, 0))
+    target = console(width=200)
+
+    repl(
+        fake_provider([ask, done]),
+        make_tools(Path.cwd()),
+        Approvals(Path.cwd()),
+        scripted_input("go"),
+        target,
+    )
+
+    expected = "[tokens: 2,450 in (2,100 read from cache, 50 written), 30 out]"
+    assert expected in output(target)
+
+
+def test_ctrl_c_mid_turn_returns_to_the_prompt(fake_provider) -> None:
+    provider = fake_provider([KeyboardInterrupt(), Turn([TextBlock("ok")], "end_turn")])
+    target = console()
+
+    repl(provider, [], Approvals(Path.cwd()), scripted_input("first", "second"), target)
+
+    assert "[interrupted]" in output(target)
+    assert provider.requests[1] == [user("first"), user("second")]
+
+
+@pytest.mark.parametrize(
+    ("last", "code"),
+    [
+        (Turn([TextBlock("done")], "end_turn"), 0),
+        (Turn([], "refusal"), 1),
+        (ProviderError("Rate limited."), 1),
+        (KeyboardInterrupt(), 130),
+    ],
+)
+def test_run_once_exit_code_says_whether_the_model_finished(
+    last: Turn | BaseException, code: int, fake_provider
+) -> None:
+    provider = fake_provider([last])
+
+    assert run_once("go", provider, [], Approvals(Path.cwd()), scripted_input(), console()) == code
+
+
+def test_run_once_without_a_terminal_denies_instead_of_asking(
+    fake_provider, tmp_path: Path
+) -> None:
+    write = ToolCall("t1", "write_file", {"path": "a.txt", "content": "x"})
+    provider = fake_provider([Turn([write], "tool_use"), Turn([TextBlock("ok")], "end_turn")])
+
+    def no_one_there(prompt: str) -> str:
+        raise AssertionError("asked for input")
+
+    approvals = Approvals(tmp_path, interactive=False)
+    code = run_once("go", provider, make_tools(tmp_path), approvals, no_one_there, console())
+
+    assert code == 0
+    [result] = provider.requests[1][-1].content
+    assert isinstance(result, ToolResult) and result.is_error
+    assert "can't ask anyone" in result.content
+    assert not (tmp_path / "a.txt").exists()
+
+
+def test_the_transcript_gets_the_whole_session(fake_provider, tmp_path: Path) -> None:
+    provider = fake_provider([Turn([TextBlock("hi")], "end_turn")])
+    transcript = Transcript(tmp_path / "t.jsonl", provider, {"model": "m"})
+
+    repl(transcript, [], Approvals(tmp_path), scripted_input("hello"), console(), transcript)
+    transcript.close()
+
+    lines = (tmp_path / "t.jsonl").read_text().splitlines()
+    assert [json.loads(line)["type"] for line in lines] == [
+        "session",
+        "message",
+        "reply",
+        "message",
+    ]

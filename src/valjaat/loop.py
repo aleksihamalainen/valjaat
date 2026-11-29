@@ -2,11 +2,15 @@ from collections.abc import Callable, Sequence
 from typing import Literal, Protocol
 
 from valjaat.approvals import Approvals, Decision
-from valjaat.messages import Block, Message, ToolCall, ToolResult, Turn, assistant, user
+from valjaat.messages import Block, Message, ToolCall, ToolResult, Turn, Usage, assistant, user
 from valjaat.tools import Tool, ToolError, validate
 
 TextCallback = Callable[[str], None]
 Answer = Literal["yes", "no", "always"]
+Outcome = Literal["done", "stopped", "step_limit", "interrupted"]
+
+INTERRUPTED_RUNNING = "Interrupted by the developer while running. It may have partly taken effect."
+INTERRUPTED_PENDING = "Not run: the developer interrupted an earlier call."
 
 
 class Provider(Protocol):
@@ -37,6 +41,14 @@ class AgentUI(Protocol):
 
     def on_step_limit(self, max_steps: int) -> None: ...
 
+    def on_usage(self, usage: Usage) -> None:
+        """Tokens used by one request, including requests whose reply was discarded."""
+        ...
+
+    def on_interrupt(self) -> None:
+        """Ctrl-C ended the turn. The history is still valid to continue from."""
+        ...
+
 
 def run_turn(
     history: list[Message],
@@ -45,31 +57,48 @@ def run_turn(
     approvals: Approvals,
     ui: AgentUI,
     max_steps: int = 50,
-) -> None:
+) -> Outcome:
     """Run one user turn: call the model, run its tools, repeat until it stops asking.
 
     ProviderError is left to the caller. Everything a tool does becomes a ToolResult.
     """
     by_name = {tool.name: tool for tool in tools}
     for _ in range(max_steps):
-        turn = provider.complete(history, ui.on_text, ui.on_thinking)
+        try:
+            turn = provider.complete(history, ui.on_text, ui.on_thinking)
+        except KeyboardInterrupt:
+            # Nothing of a half-streamed reply was added to the history, so just stop.
+            ui.on_interrupt()
+            return "interrupted"
+        ui.on_usage(turn.usage)
         if turn.incomplete:
             # A reply cut off mid tool call may have a truncated input, so none of it runs.
             ui.on_stop(turn)
-            return
+            return "stopped"
         history.append(assistant(turn.blocks))
         if not turn.tool_calls:
-            return
+            return "done"
 
         results: list[Block] = []
-        for call in turn.tool_calls:
-            ui.on_tool_call(call)
-            result = execute(call, by_name, approvals, ui)
-            ui.on_tool_result(call, result)
-            results.append(result)
+        try:
+            for call in turn.tool_calls:
+                ui.on_tool_call(call)
+                result = execute(call, by_name, approvals, ui)
+                results.append(result)
+                ui.on_tool_result(call, result)
+        except KeyboardInterrupt:
+            # The reply is already in the history, so every call in it still needs a result.
+            unfinished = turn.tool_calls[len(results) :]
+            for index, call in enumerate(unfinished):
+                message = INTERRUPTED_RUNNING if index == 0 else INTERRUPTED_PENDING
+                results.append(ToolResult(call.id, message, True))
+            history.append(user(results))
+            ui.on_interrupt()
+            return "interrupted"
         # Every call needs its result, and all of them go back in one message.
         history.append(user(results))
     ui.on_step_limit(max_steps)
+    return "step_limit"
 
 
 def execute(

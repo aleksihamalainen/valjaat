@@ -10,7 +10,7 @@ from valjaat.messages import Message, OpaqueBlock, TextBlock, Turn
 class FakeProvider:
     """Replays scripted turns. An exception in the script is raised instead of returned."""
 
-    script: list[Turn | Exception]
+    script: list[Turn | BaseException]
     requests: list[list[Message]] = field(default_factory=list)
 
     def complete(
@@ -21,7 +21,7 @@ class FakeProvider:
     ) -> Turn:
         self.requests.append(list(history))
         step = self.script.pop(0)
-        if isinstance(step, Exception):
+        if isinstance(step, BaseException):
             raise step
         for block in step.blocks:
             if isinstance(block, TextBlock):

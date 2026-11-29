@@ -79,3 +79,30 @@ def test_always_allows_only_that_exact_command(root: Path) -> None:
     assert approvals.decide(bash, {"command": "pytest"}) == Decision("allow")
     assert approvals.decide(bash, {"command": "pytest; rm -rf ."}).verdict == "ask"
     assert approvals.decide(tool(root, "write_file"), {"path": "a.txt"}).verdict == "ask"
+
+
+@pytest.mark.parametrize(
+    ("name", "input", "verdict"),
+    [
+        ("read_file", {"path": "a.txt"}, "allow"),
+        ("write_file", {"path": "a.txt"}, "deny"),
+        ("read_file", {"path": ".env"}, "deny"),
+        ("bash", {"command": "ls"}, "deny"),
+    ],
+)
+def test_without_anyone_to_ask_asking_becomes_denying(
+    root: Path, name: str, input: dict[str, str], verdict: str
+) -> None:
+    decision = Approvals(root, interactive=False).decide(tool(root, name), input)
+
+    assert decision.verdict == verdict
+    if verdict == "deny":
+        assert "this run can't ask anyone" in decision.reason
+
+
+def test_without_anyone_to_ask_grants_made_earlier_still_allow(root: Path) -> None:
+    approvals = Approvals(root, interactive=False)
+    bash = tool(root, "bash")
+    approvals.grant(bash, {"command": "pytest"})
+
+    assert approvals.decide(bash, {"command": "pytest"}) == Decision("allow")
