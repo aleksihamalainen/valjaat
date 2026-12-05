@@ -10,7 +10,7 @@
 | 3. Editing and approvals | done |
 | 4. Bash | done |
 | 5. Robustness | done |
-| 6. Definition of done | not started |
+| 6. Definition of done | done |
 
 ## Context
 
@@ -184,6 +184,11 @@ Checked in Step 5:
 - A streamed refusal's `stop_details` (category, explanation) arrives on `message_delta` and survives the SDK's final-message assembly.
 - Recovering from a refusal needs no API feature: the reply is discarded, the user message stays, and the next prompt follows it. Server-side refusal fallbacks are beta, so they stay out.
 - A real Ctrl-C mid-stream stops the request cleanly. The partial reply never enters the history.
+
+Checked in Step 6:
+- The end-to-end run below works in a real terminal, both with every approval given and with the edit denied.
+- A model given several calls in one reply often puts the test run right after the edit. A denied edit doesn't cancel that run, so the model sees the tests still failing and explains instead of retrying.
+- With only a minimal system prompt, the model sometimes edits files through `bash` instead of `edit_file`, so the live test uses the real system prompt.
 
 ## End-to-end verification
 

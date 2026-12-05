@@ -1,3 +1,6 @@
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -5,6 +8,7 @@ from typing import Any
 import pytest
 
 from valjaat.approvals import Approvals, Decision
+from valjaat.cli import system_prompt
 from valjaat.loop import INTERRUPTED_PENDING, INTERRUPTED_RUNNING, Answer, run_turn
 from valjaat.messages import (
     Message,
@@ -20,6 +24,8 @@ from valjaat.messages import (
 )
 from valjaat.providers.anthropic import AnthropicProvider
 from valjaat.tools import Tool, make_tools
+
+EXAMPLE = Path(__file__).parent.parent / "examples" / "buggy_calc"
 
 
 @dataclass
@@ -409,3 +415,30 @@ def test_live_multi_step_run_replays_thinking(tmp_path: Path) -> None:
     assert any(isinstance(b, TextBlock) and "lantern" in b.text.lower() for b in final)
     # Thinking from earlier steps was sent back on later requests without being rejected.
     assert any(isinstance(b, OpaqueBlock) for m in replies[:-1] for b in m.content)
+
+
+def _pytest_passes(root: Path) -> bool:
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=root, capture_output=True)
+    return run.returncode == 0
+
+
+@pytest.mark.live
+def test_live_agent_fixes_the_example(tmp_path: Path) -> None:
+    # The definition of done: read, edit, run pytest, see it pass, report back.
+    root = tmp_path / "buggy_calc"
+    shutil.copytree(EXAMPLE, root, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    assert not _pytest_passes(root)
+    tools = make_tools(root)
+    provider = AnthropicProvider("claude-sonnet-5-5", "low", system_prompt(root), tools)
+    history: list[Message] = [user("The test suite fails. Find out why and fix it.")]
+    ui = ScriptedUI(answers=["yes"] * 20)
+
+    outcome = run_turn(history, provider, tools, Approvals(root), ui)
+
+    assert outcome == "done"
+    asked = [event[1] for event in ui.events if event[0] == "approve"]
+    assert "edit_file" in asked
+    assert "bash" in asked
+    assert _pytest_passes(root)
+    # Fixed in the code, not by changing what the tests expect.
+    assert (root / "test_calc.py").read_text() == (EXAMPLE / "test_calc.py").read_text()

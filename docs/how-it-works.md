@@ -149,3 +149,32 @@ Every session writes a JSONL file to `~/.local/state/valjaat/transcripts/` (or u
 | `error`, `interrupted` | A request that failed or was cancelled |
 
 Writing messages is simple because history is append-only: `sync()` writes everything after the last message it wrote. It runs before each request and at the end of each turn.
+
+## The whole thing, once
+
+`examples/buggy_calc` holds the definition of done. `percent_change` divides by the new value instead of the old one, so two of its six tests fail. Here is a real run, with every approval answered `y`:
+
+```
+> The test suite fails. Find out why and fix it.
+→ bash command=ls; python -m pytest -x -q 2>&1 | tail -30
+  bash runs a command. Allow? [y]es, [n]o, [a]lways for this exact command: y
+  ✓ 18 lines
+→ read_file path=calc.py
+  ✓ 22 lines
+→ edit_file path=calc.py old_str=/ new * 100 new_str=/ old * 100
+  -    return (new - old) / new * 100
+  +    return (new - old) / old * 100
+  edit_file changes files. Allow? [y]es, [n]o, [a]lways for edit_file: y
+  ✓ 1 line
+→ bash command=python -m pytest -q 2>&1 | tail -15
+  bash runs a command. Allow? [y]es, [n]o, [a]lways for this exact command: y
+  ✓ 3 lines
+The suite now passes (6 tests). The bug was in `percent_change` in `calc.py`. ...
+[tokens: 8,599 in (5,979 read from cache, 2,610 written), 372 out]
+```
+
+Four requests made up one turn, and the transcript shows how. The model put `edit_file` and the second pytest run in the **same** reply, so their two results went back in one user message. `read_file` ran without a prompt, while the edit and both commands asked. From the second request on, most input was read from the cache, because each request repeats the one before it and adds a little.
+
+**When the edit is denied**, the same turn goes differently. The denial is only the result of that one call, so the pytest call in the same reply still runs and still fails. On the next request the model reads both results. It doesn't retry the edit: it explains the cause, gives the one-line fix, and asks what you want to do.
+
+`tests/test_loop.py::test_live_agent_fixes_the_example` repeats the run on a copy of the example with every approval answered yes. It checks that pytest passes afterwards and that the tests themselves weren't changed. An early version of the test used a one-line system prompt, and the model then fixed the file with a bash command instead of `edit_file`. The real system prompt tells the model what each tool is for, and that changes which tool it picks.
