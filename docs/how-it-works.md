@@ -1,6 +1,6 @@
 # How Valjaat works
 
-A walk through one request, grown with each step of the plan.
+A walk through one request, from prompt to tool result. For the module structure and invariants, see [architecture.md](architecture.md).
 
 ## One chat turn
 

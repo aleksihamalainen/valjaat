@@ -2,6 +2,8 @@
 
 A minimal coding agent harness, built to learn how agents work inside. It runs in your terminal, reads and edits files in the current directory, and runs commands, asking you before each change.
 
+It is small on purpose, so the whole agent can be read and understood. [How it works](docs/how-it-works.md) follows one request from prompt to tool result, [the architecture](docs/architecture.md) shows how the pieces fit together, and the rest of [`docs/`](docs/) explains the decisions behind the design.
+
 > [!WARNING]
 > **Commands are not sandboxed.** An approved `bash` command runs as you, with your access to the whole machine. The approval prompt is the only barrier. Files the agent reads can contain instructions written to mislead it (prompt injection), so read every command before you approve it. Only the file tools are kept inside the working directory.
 
@@ -58,5 +60,3 @@ uv run just check   # lint, format, types and offline tests
 uv run just fix     # apply lint fixes and formatting
 uv run just live    # tests against the real API; costs a little money
 ```
-
-`docs/how-it-works.md` follows one request through the code. `PLAN.md` has the design and its trade-offs, and `AGENTS.md` the rules for agents working on this repo.
